@@ -804,7 +804,9 @@ void forget_painting_copy(ID3D12Resource* painting) {
 std::atomic<bool> track_descriptors{false};
 bool force_tracking = false; // offline test: identify textures by tracking only
 struct MirrorHeap { uintptr_t start = 0, end = 0; std::unique_ptr<std::atomic<uint32_t>[]> ids; };
-struct HeapSnapshot { std::vector<MirrorHeap*> heaps; }; // sorted by start, never changed once published
+struct HeapRange { uintptr_t start = 0, end = 0; std::atomic<uint32_t>* ids = nullptr; };
+struct HeapSnapshot { std::vector<HeapRange> heaps; }; // sorted by start, never changed once published; in one block, so a
+                                                       // search reads no memory of the heaps themselves
 std::mutex heaps_mutex;                                   // creating heaps (rare)
 std::vector<std::unique_ptr<MirrorHeap>> heap_storage;   // kept until the device goes: a copy may still be reading one
 std::vector<std::unique_ptr<HeapSnapshot>> snapshot_storage;
@@ -819,19 +821,21 @@ std::atomic<uint32_t> texture_id_count{1}; // id 0 = none
 std::mutex texture_ids_mutex;
 std::map<std::pair<ID3D12Resource*, DXGI_FORMAT>, uint32_t> texture_id_of;
 
-MirrorHeap* mirror_of(uintptr_t address, size_t span = 1) {
+// The heap last found, per thread and per use: a copy reads one heap (a staging heap) and writes another (the
+// shader-visible one), so one cache for both would miss on nearly every copy and search twice.
+struct HeapCache { const HeapSnapshot* snapshot = nullptr; HeapRange heap; };
+thread_local HeapCache dest_heap_cache, source_heap_cache;
+// The mirror entry of the descriptor at `address` (span bytes from there must be in the same heap), or nullptr.
+std::atomic<uint32_t>* mirror_ids(uintptr_t address, size_t span, HeapCache& cache) {
     const auto snapshot = heap_snapshot.load(std::memory_order_acquire);
     if (!snapshot) return nullptr;
-    thread_local const HeapSnapshot* cached_snapshot = nullptr;
-    thread_local MirrorHeap* cached = nullptr;
-    if (cached_snapshot == snapshot && cached && address >= cached->start && address + span <= cached->end) return cached;
-    const auto& heaps = snapshot->heaps;
-    auto it = std::upper_bound(heaps.begin(), heaps.end(), address, [](uintptr_t a, const MirrorHeap* h) { return a < h->start; });
-    if (it == heaps.begin()) return nullptr;
-    MirrorHeap* heap = *--it;
-    if (address + span > heap->end) return nullptr;
-    cached_snapshot = snapshot; cached = heap;
-    return heap;
+    if (cache.snapshot != snapshot || address < cache.heap.start || address + span > cache.heap.end) {
+        const auto& heaps = snapshot->heaps;
+        auto it = std::upper_bound(heaps.begin(), heaps.end(), address, [](uintptr_t a, const HeapRange& h) { return a < h.start; });
+        if (it == heaps.begin() || address + span > (--it)->end) return nullptr;
+        cache.snapshot = snapshot; cache.heap = *it; // heaps and snapshots are never freed, so this stays valid
+    }
+    return cache.heap.ids + (address - cache.heap.start) / descriptor_size;
 }
 void register_heap(uintptr_t start, UINT count) {
     if (!count || !descriptor_size) return;
@@ -841,9 +845,9 @@ void register_heap(uintptr_t start, UINT count) {
     std::lock_guard lock(heaps_mutex);
     auto snapshot = std::make_unique<HeapSnapshot>();
     if (const auto current = heap_snapshot.load()) // a heap at the same addresses replaces released ones there
-        for (auto h : current->heaps) if (h->end <= heap->start || h->start >= heap->end) snapshot->heaps.push_back(h);
-    snapshot->heaps.push_back(heap.get());
-    std::sort(snapshot->heaps.begin(), snapshot->heaps.end(), [](const MirrorHeap* a, const MirrorHeap* b) { return a->start < b->start; });
+        for (const auto& h : current->heaps) if (h.end <= heap->start || h.start >= heap->end) snapshot->heaps.push_back(h);
+    snapshot->heaps.push_back({heap->start, heap->end, heap->ids.get()});
+    std::sort(snapshot->heaps.begin(), snapshot->heaps.end(), [](const HeapRange& a, const HeapRange& b) { return a.start < b.start; });
     heap_storage.push_back(std::move(heap));
     heap_snapshot.store(snapshot.get(), std::memory_order_release);
     snapshot_storage.push_back(std::move(snapshot));
@@ -873,12 +877,14 @@ void forget_texture_ids(ID3D12Resource* resource) {
     }
 }
 void set_tracked(uintptr_t address, uint32_t id) {
-    if (auto heap = mirror_of(address)) heap->ids[(address - heap->start) / descriptor_size].store(id, std::memory_order_relaxed);
+    thread_local HeapCache view_heap_cache; // where the sim creates views (mostly staging heaps)
+    if (auto entry = mirror_ids(address, 1, view_heap_cache)) entry->store(id, std::memory_order_relaxed);
 }
 bool tracked_texture(uintptr_t address, ID3D12Resource*& resource, DXGI_FORMAT& format) {
-    const auto heap = mirror_of(address);
-    if (!heap) return false;
-    const uint32_t id = heap->ids[(address - heap->start) / descriptor_size].load(std::memory_order_relaxed);
+    thread_local HeapCache bound_heap_cache; // the shader-visible heaps the draws bind from
+    const auto entry = mirror_ids(address, 1, bound_heap_cache);
+    if (!entry) return false;
+    const uint32_t id = entry->load(std::memory_order_relaxed);
     if (!id || id >= texture_id_count.load(std::memory_order_acquire)) return false;
     format = texture_entry(id).format.load(std::memory_order_relaxed);
     resource = texture_entry(id).resource.load(std::memory_order_relaxed);
@@ -886,13 +892,12 @@ bool tracked_texture(uintptr_t address, ID3D12Resource*& resource, DXGI_FORMAT& 
 }
 void track_copy(uintptr_t dest, uintptr_t source, UINT count) {
     const SIZE_T span = SIZE_T(count) * descriptor_size;
-    const auto to = mirror_of(dest, span);
-    if (!to) return;
-    auto* out = &to->ids[(dest - to->start) / descriptor_size];
-    const auto from = mirror_of(source, span);
-    if (!from) { for (UINT i = 0; i < count; ++i) out[i].store(0, std::memory_order_relaxed); return; } // unknown source: no screen
-    const auto* in = &from->ids[(source - from->start) / descriptor_size];
+    auto* out = mirror_ids(dest, span, dest_heap_cache);
+    if (!out) return;
+    const auto* in = mirror_ids(source, span, source_heap_cache);
+    if (!in) { for (UINT i = 0; i < count; ++i) out[i].store(0, std::memory_order_relaxed); return; } // unknown source: no screen
     if (out == in) return;
+    if (count == 1) { out->store(in->load(std::memory_order_relaxed), std::memory_order_relaxed); return; } // most copies
     if (out < in || out >= in + count) for (UINT i = 0; i < count; ++i) out[i].store(in[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
     else for (UINT i = count; i-- > 0;) out[i].store(in[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
