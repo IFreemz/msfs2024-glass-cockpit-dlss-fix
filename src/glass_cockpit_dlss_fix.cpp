@@ -240,19 +240,23 @@ std::string utf8(const wchar_t* text) {
 enum CpuSlot { cpu_draws, cpu_binds, cpu_targets, cpu_passes, cpu_views, cpu_copies, cpu_descriptors, cpu_composite, cpu_slots };
 constexpr const char* cpu_slot_names[cpu_slots]{"draws", "binds", "targets", "passes", "views", "copies", "descriptors", "composite"};
 std::atomic<bool> measuring{false};
-std::array<std::atomic<uint64_t>, cpu_slots> cpu_ticks{}, cpu_calls{};
+std::array<std::atomic<uint64_t>, cpu_slots> cpu_ticks{}, cpu_calls{}, cpu_samples{};
 // The frequent events (hundreds of thousands per second) are sampled, 1 in 64 per thread, and scaled: timing every call
 // would cost more than the work measured. The rare ones are timed every time.
 constexpr uint32_t cpu_sample_rate[cpu_slots]{64, 64, 64, 64, 1, 1, 64, 1};
-// What reading the clock twice costs by itself (it is part of every sample): measured once, subtracted from each sample.
-int64_t clock_overhead() {
-    static const int64_t overhead = [] {
-        int64_t best = INT64_MAX;
-        for (int i = 0; i < 2000; ++i) {
+// What reading the clock twice costs by itself (it is part of every sample), in clock ticks: measured once, subtracted
+// per sample in the report. The mean, not the minimum: the clock ticks every 100 ns, so the minimum is 0 ticks, and
+// subtracting it left about 15 ns in every sample (an empty call was reported as 15 ns), which made the events counted
+// in the tens of thousands per frame (descriptor copies) look several times as costly as they are.
+double clock_overhead() {
+    static const double overhead = [] {
+        constexpr int pairs = 50000;
+        uint64_t sum = 0;
+        for (int i = 0; i < pairs; ++i) {
             LARGE_INTEGER a, b; QueryPerformanceCounter(&a); QueryPerformanceCounter(&b);
-            best = std::min<int64_t>(best, b.QuadPart - a.QuadPart);
+            sum += uint64_t(b.QuadPart - a.QuadPart);
         }
-        return best == INT64_MAX ? 0 : best;
+        return double(sum) / pairs;
     }();
     return overhead;
 }
@@ -268,9 +272,9 @@ struct CpuScope {
     ~CpuScope() {
         if (!on) return;
         LARGE_INTEGER end; QueryPerformanceCounter(&end);
-        const int64_t ticks = std::max<int64_t>(end.QuadPart - start.QuadPart - clock_overhead(), 0);
-        cpu_ticks[slot].fetch_add(uint64_t(ticks) * cpu_sample_rate[slot], std::memory_order_relaxed);
+        cpu_ticks[slot].fetch_add(uint64_t(end.QuadPart - start.QuadPart) * cpu_sample_rate[slot], std::memory_order_relaxed);
         cpu_calls[slot].fetch_add(cpu_sample_rate[slot], std::memory_order_relaxed);
+        cpu_samples[slot].fetch_add(1, std::memory_order_relaxed);
     }
 };
 std::atomic<uint64_t> timestamp_frequency{0}; // of the queue the sim presents on (the upscaler runs on it too)
@@ -4082,10 +4086,13 @@ void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
         next_window = tick + cost_spacing_ms;
         for (auto& t : cpu_ticks) t = 0;
         for (auto& c : cpu_calls) c = 0;
+        for (auto& s : cpu_samples) s = 0;
         if (d) { std::lock_guard lock(d->composite_mutex); d->timed_calls = 0; }
         window_start = now;
         QueryPerformanceCounter(&started);
         clock_overhead(); // calibrated here, not inside a hot event
+        LARGE_INTEGER qpf; QueryPerformanceFrequency(&qpf);
+        LOG_ONCE("cost clock: reading it twice costs %.1f ns (subtracted from every timed call)", clock_overhead() * 1e9 / double(qpf.QuadPart));
         measuring = true;
     } else if (measuring && now - window_start >= cost_window) {
         measuring = false;
@@ -4099,7 +4106,8 @@ void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
         char cpu[512]{};
         double cpu_total = 0;
         for (int i = 0; i < cpu_slots; ++i) {
-            const double ms = double(cpu_ticks[i].load()) * ms_per_tick / double(frames);
+            const double ticks = double(cpu_ticks[i].load()) - clock_overhead() * double(cpu_samples[i].load()) * cpu_sample_rate[i];
+            const double ms = std::max(ticks, 0.0) * ms_per_tick / double(frames);
             cpu_total += ms;
             snprintf(cpu + strlen(cpu), sizeof(cpu) - strlen(cpu), " %s=%.3f(%llu)", cpu_slot_names[i], ms, cpu_calls[i].load() / frames);
         }
