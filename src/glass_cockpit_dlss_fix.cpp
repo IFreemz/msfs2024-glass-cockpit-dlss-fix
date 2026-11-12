@@ -803,8 +803,27 @@ void forget_painting_copy(ID3D12Resource* painting) {
 // never writes the same descriptors from two threads at once (D3D12 rule), so neither do the mirrors.
 std::atomic<bool> track_descriptors{false};
 bool force_tracking = false; // offline test: identify textures by tracking only
-struct MirrorHeap { uintptr_t start = 0, end = 0; std::unique_ptr<std::atomic<uint32_t>[]> ids; };
-struct HeapRange { uintptr_t start = 0, end = 0; std::atomic<uint32_t>* ids = nullptr; };
+// Each heap also has one bit per block of 64 descriptors, set once any descriptor in the block gets a texture id and never
+// cleared: a clear bit means every id in the block is 0. Only screen candidates get ids, so most blocks the sim copies
+// from stay clear, and a copy checks the few bytes of bits (in the CPU's cache) instead of reading the ids (which are
+// spread over memory the sim keeps evicting: each such read waited for memory).
+constexpr size_t descriptors_per_block = 64;
+struct MirrorHeap { uintptr_t start = 0, end = 0; std::unique_ptr<std::atomic<uint32_t>[]> ids; std::unique_ptr<std::atomic<uint64_t>[]> blocks; };
+struct HeapRange { uintptr_t start = 0, end = 0; std::atomic<uint32_t>* ids = nullptr; std::atomic<uint64_t>* blocks = nullptr; };
+// Whether the descriptors [first, first + count) may hold texture ids (count > 0).
+bool blocks_used(const HeapRange& heap, size_t first, size_t count) {
+    for (size_t b = first / descriptors_per_block, last = (first + count - 1) / descriptors_per_block; b <= last; ++b)
+        if (heap.blocks[b / 64].load(std::memory_order_relaxed) & (uint64_t(1) << (b % 64))) return true;
+    return false;
+}
+// Marks those descriptors' blocks as used, before ids other than 0 are written there.
+void use_blocks(const HeapRange& heap, size_t first, size_t count) {
+    for (size_t b = first / descriptors_per_block, last = (first + count - 1) / descriptors_per_block; b <= last; ++b) {
+        auto& word = heap.blocks[b / 64];
+        const uint64_t bit = uint64_t(1) << (b % 64);
+        if (!(word.load(std::memory_order_relaxed) & bit)) word.fetch_or(bit, std::memory_order_relaxed);
+    }
+}
 struct HeapSnapshot { std::vector<HeapRange> heaps; }; // sorted by start, never changed once published; in one block, so a
                                                        // search reads no memory of the heaps themselves
 std::mutex heaps_mutex;                                   // creating heaps (rare)
@@ -825,8 +844,8 @@ std::map<std::pair<ID3D12Resource*, DXGI_FORMAT>, uint32_t> texture_id_of;
 // shader-visible one), so one cache for both would miss on nearly every copy and search twice.
 struct HeapCache { const HeapSnapshot* snapshot = nullptr; HeapRange heap; };
 thread_local HeapCache dest_heap_cache, source_heap_cache;
-// The mirror entry of the descriptor at `address` (span bytes from there must be in the same heap), or nullptr.
-std::atomic<uint32_t>* mirror_ids(uintptr_t address, size_t span, HeapCache& cache) {
+// The mirrored heap holding the descriptor at `address` (span bytes from there must be in the same heap), or nullptr.
+const HeapRange* mirror_heap(uintptr_t address, size_t span, HeapCache& cache) {
     const auto snapshot = heap_snapshot.load(std::memory_order_acquire);
     if (!snapshot) return nullptr;
     if (cache.snapshot != snapshot || address < cache.heap.start || address + span > cache.heap.end) {
@@ -835,18 +854,19 @@ std::atomic<uint32_t>* mirror_ids(uintptr_t address, size_t span, HeapCache& cac
         if (it == heaps.begin() || address + span > (--it)->end) return nullptr;
         cache.snapshot = snapshot; cache.heap = *it; // heaps and snapshots are never freed, so this stays valid
     }
-    return cache.heap.ids + (address - cache.heap.start) / descriptor_size;
+    return &cache.heap;
 }
 void register_heap(uintptr_t start, UINT count) {
     if (!count || !descriptor_size) return;
     auto heap = std::make_unique<MirrorHeap>();
     heap->start = start; heap->end = start + SIZE_T(count) * descriptor_size;
     heap->ids = std::make_unique<std::atomic<uint32_t>[]>(count); // value-initialised: all 0
+    heap->blocks = std::make_unique<std::atomic<uint64_t>[]>((count + descriptors_per_block * 64 - 1) / (descriptors_per_block * 64));
     std::lock_guard lock(heaps_mutex);
     auto snapshot = std::make_unique<HeapSnapshot>();
     if (const auto current = heap_snapshot.load()) // a heap at the same addresses replaces released ones there
         for (const auto& h : current->heaps) if (h.end <= heap->start || h.start >= heap->end) snapshot->heaps.push_back(h);
-    snapshot->heaps.push_back({heap->start, heap->end, heap->ids.get()});
+    snapshot->heaps.push_back({heap->start, heap->end, heap->ids.get(), heap->blocks.get()});
     std::sort(snapshot->heaps.begin(), snapshot->heaps.end(), [](const HeapRange& a, const HeapRange& b) { return a.start < b.start; });
     heap_storage.push_back(std::move(heap));
     heap_snapshot.store(snapshot.get(), std::memory_order_release);
@@ -878,25 +898,41 @@ void forget_texture_ids(ID3D12Resource* resource) {
 }
 void set_tracked(uintptr_t address, uint32_t id) {
     thread_local HeapCache view_heap_cache; // where the sim creates views (mostly staging heaps)
-    if (auto entry = mirror_ids(address, 1, view_heap_cache)) entry->store(id, std::memory_order_relaxed);
+    const auto heap = mirror_heap(address, 1, view_heap_cache);
+    if (!heap) return;
+    const size_t index = (address - heap->start) / descriptor_size;
+    if (id) use_blocks(*heap, index, 1);
+    else if (!blocks_used(*heap, index, 1)) return; // already 0
+    heap->ids[index].store(id, std::memory_order_relaxed);
 }
 bool tracked_texture(uintptr_t address, ID3D12Resource*& resource, DXGI_FORMAT& format) {
     thread_local HeapCache bound_heap_cache; // the shader-visible heaps the draws bind from
-    const auto entry = mirror_ids(address, 1, bound_heap_cache);
-    if (!entry) return false;
-    const uint32_t id = entry->load(std::memory_order_relaxed);
+    const auto heap = mirror_heap(address, 1, bound_heap_cache);
+    if (!heap) return false;
+    const size_t index = (address - heap->start) / descriptor_size;
+    if (!blocks_used(*heap, index, 1)) return false;
+    const uint32_t id = heap->ids[index].load(std::memory_order_relaxed);
     if (!id || id >= texture_id_count.load(std::memory_order_acquire)) return false;
     format = texture_entry(id).format.load(std::memory_order_relaxed);
     resource = texture_entry(id).resource.load(std::memory_order_relaxed);
     return resource != nullptr;
 }
 void track_copy(uintptr_t dest, uintptr_t source, UINT count) {
+    if (!count) return;
     const SIZE_T span = SIZE_T(count) * descriptor_size;
-    auto* out = mirror_ids(dest, span, dest_heap_cache);
-    if (!out) return;
-    const auto* in = mirror_ids(source, span, source_heap_cache);
-    if (!in) { for (UINT i = 0; i < count; ++i) out[i].store(0, std::memory_order_relaxed); return; } // unknown source: no screen
+    const auto to = mirror_heap(dest, span, dest_heap_cache);
+    if (!to) return;
+    const size_t to_index = (dest - to->start) / descriptor_size;
+    auto* out = to->ids + to_index;
+    const auto from = mirror_heap(source, span, source_heap_cache);
+    const size_t from_index = from ? (source - from->start) / descriptor_size : 0;
+    if (!from || !blocks_used(*from, from_index, count)) { // unknown source, or none of its descriptors is a screen
+        if (blocks_used(*to, to_index, count)) for (UINT i = 0; i < count; ++i) out[i].store(0, std::memory_order_relaxed);
+        return;
+    }
+    const auto* in = from->ids + from_index;
     if (out == in) return;
+    use_blocks(*to, to_index, count);
     if (count == 1) { out->store(in->load(std::memory_order_relaxed), std::memory_order_relaxed); return; } // most copies
     if (out < in || out >= in + count) for (UINT i = 0; i < count; ++i) out[i].store(in[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
     else for (UINT i = count; i-- > 0;) out[i].store(in[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
