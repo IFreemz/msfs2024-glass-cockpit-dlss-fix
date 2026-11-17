@@ -1202,14 +1202,20 @@ struct Map {
     UINT history_w = 0, history_h = 0;
     std::array<uint32_t, 8> history_parity{}, history_frames{};
     std::array<uint64_t, 8> history_present{}; // present count + 1 of each view's last history write (0 = none)
-    // With DLSS Frame Generation the sim runs the upscaler up to three times per frame into the same output, each run
-    // replacing the picture (and the fix with it). The map of the last fixed call is kept, and a repeated call for the
-    // same frame (same output, same camera jitter: a new frame always has another jitter) gets the fix again from it.
+    // With DLSS Frame Generation the sim runs the upscaler several times per frame into the same output (three times at
+    // 3x), each run replacing the picture (and the fix with it). The first call's output after the fix is kept, and a
+    // repeated call for the same frame (same output, same camera jitter: a new frame always has another jitter) gets its
+    // fixed pixels copied back where that call's composite pass acted (see restore). Measuring and clearing again cost as
+    // much GPU time as the first call, each time (the sim's main thread waited for it: Fenix A320 with frame generation).
     // Under composite_mutex; flat (one view) only.
-    ComPtr<ID3D12Resource> repeat_map;
     const void* repeat_output = nullptr;
     float repeat_jitter_x = 0, repeat_jitter_y = 0;
-    bool repeat_valid = false;
+    std::array<uint32_t, 24> repeat_constants{}; // the first call's root constants (the restore pass runs with them)
+    ComPtr<ID3D12Resource> repeat_fixed;
+    bool repeat_fixed_valid = false;
+    // Present count + 1 of the last repeated call: the copies for repeated calls are made only while they come (frame
+    // generation on), not on every frame.
+    uint64_t repeat_seen = 0;
 };
 
 struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
@@ -1239,7 +1245,7 @@ struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
     std::mutex composite_mutex;
     bool composite_ready = false, composite_failed = false, accumulators_zeroed = false, output_readable = false;
     ComPtr<ID3D12RootSignature> root;
-    std::array<ComPtr<ID3D12PipelineState>, 6> passes; // zero, fit, solve, composite, clear, glass_filter
+    std::array<ComPtr<ID3D12PipelineState>, 7> passes; // zero, fit, solve, composite, clear, glass_filter, restore
     ComPtr<ID3D12DescriptorHeap> heap, scratch;
     ComPtr<ID3D12Resource> sums, params, edge_bounds;
     ComPtr<ID3D12Resource> params_readback; // brightness match per screen, copied out now and then for the log
@@ -1257,6 +1263,7 @@ struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
     ComPtr<ID3D12QueryHeap> timestamps; // cost diagnostics: start and end of the passes of each upscaler call
     ComPtr<ID3D12Resource> timestamps_readback;
     UINT timed_calls = 0; // under composite_mutex
+    std::array<uint8_t, max_timed_calls> timed_kind{}; // 0: a first call, 1: a repeated call (copied back)
 };
 
 struct __declspec(uuid("9E1F3C77-5A2B-4D8E-B0C4-71D6A2E9F015")) ListState {
@@ -2566,9 +2573,9 @@ bool create_composite(DeviceState& d) {
     ComPtr<ID3DBlob> blob, error;
     if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
         FAILED(d.native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&d.root)))) return false;
-    const std::array<std::pair<const unsigned char*, size_t>, 6> code{{
+    const std::array<std::pair<const unsigned char*, size_t>, 7> code{{
         {cs_zero, sizeof(cs_zero)}, {cs_fit, sizeof(cs_fit)}, {cs_solve, sizeof(cs_solve)}, {cs_composite, sizeof(cs_composite)}, {cs_clear, sizeof(cs_clear)},
-        {cs_glass_filter, sizeof(cs_glass_filter)}}};
+        {cs_glass_filter, sizeof(cs_glass_filter)}, {cs_restore, sizeof(cs_restore)}}};
     for (size_t i = 0; i < code.size(); ++i) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC p{d.root.Get(), {code[i].first, code[i].second}};
         if (FAILED(d.native->CreateComputePipelineState(&p, IID_PPV_ARGS(&d.passes[i])))) return false;
@@ -3310,6 +3317,20 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         log(d.composite_ready ? "composite_init ok" : "ERROR composite_init failed (shader model 6.6 / 64-bit atomics unsupported?) - overlay disabled");
         if (!d.composite_ready) return;
     }
+    // Frame generation: a repeated upscaler call for the same frame gets the first call's fixed pixels copied back (see
+    // Map::repeat_fixed). Its screens are the first call's, and so are the brightness match, the glass layer and the
+    // learnt edges: nothing is measured or cleared again.
+    const bool repeat = !fresh && map->layers == 1 && map->repeat_output == output &&
+        map->repeat_jitter_x == u.jitter_x && map->repeat_jitter_y == u.jitter_y;
+    if (repeat) {
+        map->repeat_seen = present_count.load(std::memory_order_relaxed) + 1;
+        // Nothing kept for it (the first frame after frame generation was switched on): left alone. The map holds no
+        // screens any more, and measuring it again would only empty the tiles and turn the learnt edges.
+        if (!map->repeat_fixed_valid) {
+            LOG_ONCE("note repeated %s call for the same frame left alone: nothing kept for it yet (the next frame's are)", u.name);
+            return;
+        }
+    }
     // Descriptors for this frame (ring avoids overwriting ones the GPU may still read).
     const UINT first = UINT(d.frame++ % ring_size) * descriptors_per_frame;
     auto cpu = d.heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(first) * descriptor_size;
@@ -3380,7 +3401,8 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     }
     temporal = temporal && map->history;
     uint32_t history_info = 0, frame_index = 0;
-    if (temporal) {
+    // A repeated call for the same frame: the first call's history slice and sample position (its constants are used).
+    if (temporal && !repeat) {
         // Last frame's history is used only if it is this view's from the previous frame or two (not from before the
         // option was switched off and on, a pause, or another view).
         const uint64_t now = present_count.load(std::memory_order_relaxed) + 1;
@@ -3389,7 +3411,7 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         history_info = map->history_parity[layer] | (recent ? 2u : 0u);
         frame_index = map->history_frames[layer]++;
         map->history_present[layer] = now;
-    } else map->history_present.fill(0);
+    } else if (!temporal) map->history_present.fill(0);
     D3D12_UNORDERED_ACCESS_VIEW_DESC history_view{DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_UAV_DIMENSION_TEXTURE2DARRAY};
     history_view.Texture2DArray = {0, 0, map->layers * 2, 0};
     d.native->CreateUnorderedAccessView(temporal ? map->history.Get() : nullptr, nullptr, &history_view, at(uav_base + 5));
@@ -3432,7 +3454,7 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         jitter_positive ? jitter_x : -jitter_x, jitter_positive ? jitter_y : -jitter_y, 0.25f, (tint ? 2u : 0u) | (output_readable ? 4u : 0u) | (smoothing_percent > 0 ? 8u : 0u) | (dark_screen_fix ? 16u : 0u) | (seam_fix ? 32u : 0u) | (temporal ? 64u : 0u) | (soft_smoothing ? 128u : 0u) | (stable_edges ? 256u : 0u) | (mip0_only ? 512u : 0u) | (calm_glass ? 4096u : 0u) | (depth ? 16384u : 0u) | (direction == 1 ? 32768u : 0u) | debug_flags.load(),
         smoothing_percent / 50.0f, layer, glass_percent / 100.0f, edge_fade_percent / 100.0f,
         edge_stretch_percent / 100.0f, detail_clamp_percent / 100.0f,
-        angle_soften_percent / 100.0f, history_info, frame_index, bounds_reset.exchange(0), d.diag_index, edge_trim_percent / 100.0f, inverted_slots, painted_slots};
+        angle_soften_percent / 100.0f, history_info, frame_index, repeat ? 0u : bounds_reset.exchange(0), d.diag_index, edge_trim_percent / 100.0f, inverted_slots, painted_slots};
     d.diag_calls[d.diag_index & 63] = {present_count.load(std::memory_order_relaxed), map->recorded_present.load(), pending, map->views.load(), output, GetCurrentThreadId()};
 
     auto native = state->native;
@@ -3461,8 +3483,14 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         }
         waiting = true;
     }
-    const bool capturing = !waiting && capture_requested.load(std::memory_order_relaxed) > 0 && capture_countdown.fetch_sub(1) <= 0;
+    // A repeated call is not captured (the capture records what each pass read: the first call's).
+    const bool capturing = !repeat && !waiting && capture_requested.load(std::memory_order_relaxed) > 0 && capture_countdown.fetch_sub(1) <= 0;
     if (capturing) capture_countdown = capture_spacing - 1;
+    if (repeat) { // the first call's output after the fix, in place of the scene
+        D3D12_SHADER_RESOURCE_VIEW_DESC fixed_srv{out_format, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+        fixed_srv.Texture2D.MipLevels = 1;
+        d.native->CreateShaderResourceView(map->repeat_fixed.Get(), &fixed_srv, at(1));
+    }
     if (capturing) {
         capture = {{}, {}, u.name, render_w, render_h, out_w, out_h, layer, jitter_x, jitter_y, -1, false};
         capture_copy(d.native, native, colour, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, in_format, "1-sim-raw-frame", capture);
@@ -3482,21 +3510,16 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         d.native->CreateUnorderedAccessView(capturing ? map->fit_input.Get() : nullptr, nullptr, &fit_view, at(uav_base + 11));
     }
     const UINT timed = measuring.load(std::memory_order_relaxed) && d.timestamps && d.timed_calls < max_timed_calls ? ++d.timed_calls : 0;
+    if (timed) d.timed_kind[timed - 1] = uint8_t(repeat ? 1 : 0);
     if (timed) native->EndQuery(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * 2);
-    // Frame generation: a repeated upscaler call for the frame just fixed. Its screens were cleared from the map after the
-    // first call; put them back.
-    const bool repeat = !fresh && map->layers == 1 && map->repeat_valid && map->repeat_output == output &&
-        map->repeat_jitter_x == jitter_x && map->repeat_jitter_y == jitter_y;
+    // Frame generation: a repeated upscaler call for the frame just fixed, with exactly what the first call's composite pass
+    // was given (the screen capture bit aside). Bit 22: the same frame again.
     if (repeat) {
-        transition(native, map->texture.Get(), map_resting, D3D12_RESOURCE_STATE_COPY_DEST);
-        native->CopyResource(map->texture.Get(), map->repeat_map.Get());
-        transition(native, map->texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, map_resting);
-        if (stats.repeated_calls++ == 0) log("milestone repeated %s call for the same frame (frame generation): the fix is drawn again on it", u.name);
-        // Bit 22: the same frame again, so painted readouts' change ages (see painted_history) don't count it twice.
-        constants.flags |= 1u << 22;
+        if (stats.repeated_calls++ == 0) log("milestone repeated %s call for the same frame (frame generation): the first call's fixed pixels are copied back on it", u.name);
+        std::memcpy(&constants, map->repeat_constants.data(), sizeof(constants));
+        constants.flags = (constants.flags & ~65536u) | 1u << 22;
         native->SetComputeRoot32BitConstants(0, 24, &constants, 0);
     }
-    // The map as this call uses it (a repeated call's screens are only back after the copy above).
     if (capturing) capture_copy(d.native, native, map->texture.Get(), layer /* one mip: subresource = layer */, map_resting, glass::map_format, "map", capture);
     if (!d.accumulators_zeroed) {
         native->SetPipelineState(d.passes[0].Get());
@@ -3506,16 +3529,18 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         constants.flags |= 1;
         native->SetComputeRoot32BitConstants(0, 24, &constants, 0);
     }
-    native->SetPipelineState(d.passes[1].Get());
-    native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
-    uav_barrier(native);
-    native->SetPipelineState(d.passes[2].Get());
-    native->Dispatch(1, 1, 1);
-    uav_barrier(native); // the glass filter reads this frame's brightness match (painted readouts' light)
-    native->SetPipelineState(d.passes[5].Get());
-    native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
-    uav_barrier(native);
-    if (d.params_readback) {
+    if (!repeat) {
+        native->SetPipelineState(d.passes[1].Get());
+        native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        uav_barrier(native);
+        native->SetPipelineState(d.passes[2].Get());
+        native->Dispatch(1, 1, 1);
+        uav_barrier(native); // the glass filter reads this frame's brightness match (painted readouts' light)
+        native->SetPipelineState(d.passes[5].Get());
+        native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        uav_barrier(native);
+    }
+    if (d.params_readback && !repeat) {
         const uint64_t now = ++d.readback_calls;
         log_brightness(d);
         uint64_t next = d.readback_next.load();
@@ -3527,35 +3552,52 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
             d.readback_ready = now + 30;
         }
     }
-    native->SetPipelineState(d.passes[3].Get());
+    native->SetPipelineState(d.passes[repeat ? 6 : 3].Get()); // copied back: where the composite pass could act (see restore)
     native->Dispatch((out_w + 7) / 8, (out_h + 7) / 8, 1);
     if (fresh && map->layers == 1) {
-        if (!map->repeat_map) {
-            auto desc = map->texture->GetDesc();
-            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-            if (FAILED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&map->repeat_map))))
-                map->repeat_map = nullptr;
-        }
-        if (map->repeat_map) {
-            transition(native, map->texture.Get(), map_resting, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            transition(native, map->repeat_map.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            native->CopyResource(map->repeat_map.Get(), map->texture.Get());
-            transition(native, map->repeat_map.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            transition(native, map->texture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, map_resting);
-            map->repeat_valid = true;
-            map->repeat_output = output;
-            map->repeat_jitter_x = jitter_x;
-            map->repeat_jitter_y = jitter_y;
+        // What repeated calls of this frame get copied back: this call's output after the fix, kept only while repeated calls
+        // come (frame generation on), so without them there is no copy per frame.
+        const bool expect = map->repeat_seen && present_count.load(std::memory_order_relaxed) + 1 - map->repeat_seen <= 240;
+        map->repeat_fixed_valid = false;
+        map->repeat_output = output;
+        map->repeat_jitter_x = jitter_x;
+        map->repeat_jitter_y = jitter_y;
+        static_assert(sizeof(constants) == sizeof(map->repeat_constants));
+        std::memcpy(map->repeat_constants.data(), &constants, sizeof(constants));
+        if (expect && out.DepthOrArraySize == 1) {
+            if (map->repeat_fixed) {
+                const auto kept = map->repeat_fixed->GetDesc();
+                if (kept.Width != out.Width || kept.Height != out.Height || kept.Format != out.Format) { map->retired.push_back(map->repeat_fixed); map->repeat_fixed = nullptr; }
+            }
+            if (!map->repeat_fixed) {
+                D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+                D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, out.Width, out.Height, 1, 1, out.Format, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+                const bool made = SUCCEEDED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&map->repeat_fixed)));
+                if (!made) map->repeat_fixed = nullptr;
+                log("repeated calls: the output after the fix kept for them %llux%u format=%u: %s", out.Width, out.Height, unsigned(out.Format), made ? "made" : "FAILED");
+            }
+            if (map->repeat_fixed) {
+                transition(native, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(native, map->repeat_fixed.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                D3D12_TEXTURE_COPY_LOCATION to{map->repeat_fixed.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, from{output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                native->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                transition(native, map->repeat_fixed.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                transition(native, output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                map->repeat_fixed_valid = true;
+            }
         }
     }
-    transition(native, map->texture.Get(), map_resting, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // Not for a repeated call: the map was cleared after the first call already, and the call number stays (the learnt
+    // edges' halves turn with it).
+    if (!repeat) {
+        transition(native, map->texture.Get(), map_resting, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        uav_barrier(native);
+        native->SetPipelineState(d.passes[4].Get());
+        native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        transition(native, map->texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, map_resting);
+    }
     uav_barrier(native);
-    native->SetPipelineState(d.passes[4].Get());
-    native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
-    transition(native, map->texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, map_resting);
-    uav_barrier(native);
-    if (d.diag_readback) {
+    if (d.diag_readback && !repeat) {
         const uint64_t now = present_count.load(std::memory_order_relaxed);
         if (d.diag_ready != UINT64_MAX && now >= d.diag_ready) {
             const uint32_t* counts = nullptr;
@@ -3595,7 +3637,7 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
             ++d.diag_dumps;
         }
     }
-    ++d.diag_index;
+    if (!repeat) ++d.diag_index;
     if (timed) {
         native->EndQuery(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * 2 + 1);
         native->ResolveQueryData(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * 2, 2, d.timestamps_readback.Get(), uint64_t(timed - 1) * 2 * sizeof(uint64_t));
@@ -4075,7 +4117,7 @@ void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
             cpu_total += ms;
             snprintf(cpu + strlen(cpu), sizeof(cpu) - strlen(cpu), " %s=%.3f(%llu)", cpu_slot_names[i], ms, cpu_calls[i].load() / frames);
         }
-        char gpu[160] = "gpu=unavailable";
+        char gpu[320] = "gpu=unavailable";
         const uint64_t frequency = timestamp_frequency.load();
         if (d && d->timestamps_readback && frequency) {
             std::lock_guard lock(d->composite_mutex);
@@ -4084,15 +4126,23 @@ void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
             const D3D12_RANGE range{0, SIZE_T(calls) * 2 * sizeof(uint64_t)};
             if (calls && SUCCEEDED(d->timestamps_readback->Map(0, &range, reinterpret_cast<void**>(&stamps)))) {
                 double sum = 0, worst = 0; UINT valid = 0;
+                double kind_sum[2]{}; UINT kind_count[2]{};
                 for (UINT i = 0; i < calls; ++i) {
                     if (stamps[i * 2 + 1] <= stamps[i * 2]) continue;
                     const double ms = double(stamps[i * 2 + 1] - stamps[i * 2]) * 1000.0 / double(frequency);
                     if (ms > 100) continue; // not finished or garbage
                     sum += ms; worst = std::max(worst, ms); ++valid;
+                    const unsigned kind = std::min<unsigned>(d->timed_kind[i], 1);
+                    kind_sum[kind] += ms; ++kind_count[kind];
                 }
                 const D3D12_RANGE none{0, 0};
                 d->timestamps_readback->Unmap(0, &none);
-                if (valid) snprintf(gpu, sizeof(gpu), "gpu_ms_per_frame=%.3f (per upscaler call avg=%.3f max=%.3f, %u calls)", sum / double(frames), sum / valid, worst, valid);
+                // Frame generation: the first call of each frame, and the repeated ones (copied back).
+                if (valid && kind_count[1])
+                    snprintf(gpu, sizeof(gpu), "gpu_ms_per_frame=%.3f (per upscaler call avg=%.3f max=%.3f, %u calls; first calls %.3f (%u), repeated copied back %.3f (%u))",
+                        sum / double(frames), sum / valid, worst, valid, kind_count[0] ? kind_sum[0] / kind_count[0] : 0.0, kind_count[0],
+                        kind_count[1] ? kind_sum[1] / kind_count[1] : 0.0, kind_count[1]);
+                else if (valid) snprintf(gpu, sizeof(gpu), "gpu_ms_per_frame=%.3f (per upscaler call avg=%.3f max=%.3f, %u calls)", sum / double(frames), sum / valid, worst, valid);
                 else snprintf(gpu, sizeof(gpu), "gpu=no finished samples (%u calls)", calls);
             } else if (!calls) snprintf(gpu, sizeof(gpu), "gpu=no upscaler calls drawn");
         }
