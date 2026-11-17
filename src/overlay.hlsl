@@ -1453,3 +1453,18 @@ void clear(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID)
         edge_bounds.Store(brightness_dimmest + id.x * 4, 0);
     }
 }
+
+// Frame generation: a repeated upscaler call for the same frame gets the first call's fixed pixels back (that call's output
+// after the fix, bound in place of the scene) wherever the composite pass could have acted: the same early-outs, with the
+// first call's constants and its tiles (the fit pass writes them, the clear pass leaves them). No screen is read again.
+[numthreads(8, 8, 1)]
+void restore(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= output_size)) return;
+    float2 location = (float2(id.xy) + 0.5) * map_per_output - 0.5 + jitter;
+    int2 cell = int2(floor(location));
+    if (any(cell < 0) || any(cell + 1 >= int2(map_size))) return;
+    uint2 tile_size = (map_size + 7) / 8;
+    if (!tiles[uint2(cell) / 8] && !tiles[min(uint2(cell + 1) / 8, tile_size - 1)]) return;
+    output[id.xy] = scene.Load(int3(id.xy, 0));
+}
