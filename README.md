@@ -257,6 +257,9 @@ Tested on the Microsoft Store / Xbox app (Game Pass) version and by the communit
   `renodx-dlss.addon64` installed, the sim can freeze when a Fenix aircraft loads. This happens with this fix removed
   too, so it's between RenoDX and the Fenix; if you get it, remove `renodx-dlss.addon64` (OptiScaler or OptiShade also
   offer Neural Rendering).
+- **ASUS GPU Tweak III:** older versions (1.9.5.8 in the report) crashed the sim at startup or when entering VR
+  together with ReShade, also without this fix and with its OSD off or the sim on its blacklist. Updating GPU Tweak
+  III (2.2.2.3) solved it (user report).
 - **Extra DLSS passes:** if a mod or the sim runs a second DLSS pass at the internal resolution, 0.8.3 or newer keeps
   the fix on the sim's real upscale (the one with the largest output).
 - **Standalone DLSS Glass Cockpit Refresh** ([wesimglide.org](https://wesimglide.org/otherdata/tools/Standalone-DLSS-Glass-Cockpit-Refresh.html)):
