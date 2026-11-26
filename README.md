@@ -286,6 +286,9 @@ standalone needs 1.0.4 or newer (tested by the community).
   RX 7900 XTX and an RX 9070 XT). Older versions could crash the sim at about 68% loading.
 - **REX Atmos:** with Atmos' **Overall Light** at 0, fixed screens flickered in daylight (user report); the default (16)
   is fine.
+- **ASUS GPU Tweak III:** older versions (1.9.5.8 in the report) crashed the sim at startup or when entering VR
+  together with ReShade, also without this fix and with its OSD off or the sim on its blacklist. Updating GPU Tweak
+  III (2.2.2.3) solved it (user report).
 - **Extra DLSS passes:** if a mod or the sim runs a second DLSS pass, the fix stays on the sim's real upscale (the one
   with the largest output).
 - **Standalone as an `.asi` through an ASI loader:** don't. It's usually loaded after the sim has set up its graphics,
