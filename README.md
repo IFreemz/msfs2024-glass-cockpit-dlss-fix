@@ -98,7 +98,7 @@ works the same under three names, so give it one that's free:
 
 | Already in the game folder | Install the fix as |
 |---|---|
-| ReShade or OptiScaler (`dxgi.dll`) | `version.dll` |
+| ReShade or OptiScaler (`dxgi.dll`) | `version.dll` (or `winmm.dll`, with 1.1.1 or newer) |
 | DLSS Enabler (`version.dll`, its default) | `winmm.dll` |
 | dashdogy's RTX40MFG-Unlock (`winmm.dll`) | `version.dll` (its Backspace menu then works too) |
 
@@ -343,6 +343,8 @@ problems in plain words, e.g. no upscaler selected, or a sim update that changed
 |---|---|
 | Add-on: no "Glass Cockpit DLSS Fix" tab in the ReShade menu | The add-on isn't loaded. If the ReShade menu has no **Add-ons** tab, reinstall ReShade with the *full add-on support* download. Check that the file is next to the ReShade DLL, and that **Settings → Add-on search path** in the ReShade menu points to that folder. |
 | Standalone: no `glass-cockpit-dlss-fix.log` appears | The DLL isn't loaded. Check that it is named `dxgi.dll`, `version.dll` or `winmm.dll` and is in the same folder as `FlightSimulator2024.exe` (Windows may hide the `.dll` extension: it must not be `dxgi.dll.dll`) |
+| Standalone: not loaded as `version.dll` | Install it as `winmm.dll` instead, or untick **Disable fullscreen optimizations** in the Compatibility tab of `FlightSimulator2024.exe`'s properties: with it, Windows loads its own `version.dll` first |
+| "Cockpit screens are drawn but could not be recorded" | Update to 1.1.1 or newer: older versions could not record screens with the add-on and the standalone both installed, or with the standalone as `winmm.dll` under ReShade. Install only one of the two |
 | Standalone: log says "loaded after the sim created its graphics device" | The DLL was loaded too late, usually as an `.asi`. Install it as `dxgi.dll`, `version.dll` or `winmm.dll` next to `FlightSimulator2024.exe` |
 | Nothing changes, no green tint | Check that DLSS or FSR is selected (add-on: that ReShade is the *full add-on support* build and the file is next to the ReShade DLL). Then read the tab or status file, and the log. |
 | Sim crashes while an FSLabs aircraft loads | Update to 1.0.1 or newer (1.0.0 only) |

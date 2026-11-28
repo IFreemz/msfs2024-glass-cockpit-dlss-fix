@@ -18,6 +18,9 @@ $cases = @(
     @{ Args = @('--vr', '--occluder'); Name = 'Offline VR occlusion test' }
     # Screen textures identified by descriptor tracking only (how AMD/Intel GPUs run).
     @{ Args = @('--track'); Name = 'Offline descriptor tracking test' }
+    # 64-byte descriptors (Intel's newer GPUs; here Windows' software GPU), found by their bytes and by tracking.
+    @{ Args = @('--warp'); Name = 'Offline 64-byte descriptor test' }
+    @{ Args = @('--warp', '--track'); Name = 'Offline 64-byte descriptor tracking test' }
     # A virtual painting drawn by a translucent material the fix doesn't know (Fenix A320 readouts, "FCU readouts: New").
     @{ Args = @('--painted'); Name = 'Offline painted screen test' }
     @{ Args = @('--painted', '--track'); Name = 'Offline painted screen descriptor tracking test' }
@@ -69,7 +72,8 @@ $cases = @(
 )
 # The standalone as winmm.dll runs the first three cases: only how it is loaded differs.
 $hosts = @(@{ Folder = 'test'; Name = 'dxgi.dll' }, @{ Folder = 'test-winmm'; Name = 'standalone as winmm.dll'; Cases = 3 },
-    @{ Folder = 'test-addon'; Name = 'ReShade add-on' }) |
+    @{ Folder = 'test-addon'; Name = 'ReShade add-on' }, @{ Folder = 'test-winmm-reshade'; Name = 'standalone as winmm.dll under ReShade' },
+    @{ Folder = 'test-both'; Name = 'ReShade add-on with the standalone installed too' }) |
     Where-Object { Test-Path -LiteralPath (Join-Path $build "$($_.Folder)\FlightSimulator2024.exe") }
 if (-not $hosts) { throw 'No test host: build with scripts\build.ps1 -Test first' }
 foreach ($testHost in $hosts) {

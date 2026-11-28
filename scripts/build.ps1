@@ -187,6 +187,18 @@ try {
             Copy-Item (Join-Path $testHost 'OptiScaler\amd_fidelityfx_upscaler_dx12.dll') (Join-Path $addonHost 'OptiScaler')
             Copy-Item -LiteralPath 'glass-cockpit-dlss-fix.addon64' -Destination $addonHost
             Copy-Item -LiteralPath $ReShadeDll -Destination (Join-Path $addonHost 'ReShade64.asi')
+            # ReShade as dxgi.dll (for its effects) and the standalone as winmm.dll, loaded after it: the device the fix's hook
+            # sees is ReShade's wrapper (build	est-winmm-reshade).
+            $wrappedHost = Join-Path $build 'test-winmm-reshade'
+            if (Test-Path -LiteralPath $wrappedHost) { Remove-Item -LiteralPath $wrappedHost -Recurse -Force }
+            Copy-Item -LiteralPath $winmmHost -Destination $wrappedHost -Recurse
+            Copy-Item -LiteralPath $ReShadeDll -Destination (Join-Path $wrappedHost 'dxgi.dll')
+            # Both installed at once, the standalone loaded first (build	est-both): the add-on must fix the screens, the
+            # standalone stay off.
+            $bothHost = Join-Path $build 'test-both'
+            if (Test-Path -LiteralPath $bothHost) { Remove-Item -LiteralPath $bothHost -Recurse -Force }
+            Copy-Item -LiteralPath $addonHost -Destination $bothHost -Recurse
+            Copy-Item -LiteralPath 'dxgi.dll' -Destination (Join-Path $bothHost 'winmm.dll')
         } else {
             Write-Warning 'No ReShade DLL with add-on support found: the add-on test host is skipped (pass -ReShadeDll <path to ReShade64.dll>)'
         }

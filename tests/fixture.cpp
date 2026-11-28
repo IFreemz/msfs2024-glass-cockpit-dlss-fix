@@ -244,11 +244,11 @@ int main(int argc, char** argv) {
     try {
         const auto here = std::filesystem::path(argv[0]).parent_path();
         require(LoadLibraryW((here / L"_nvngx.dll").c_str()) != nullptr, "fake _nvngx.dll missing");
-        bool fsr = false, vr = false, screen_t0 = false, reload = false, hotpatch = false, bench = false, nested = false, optiscaler_fsr = false,
+        bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, optiscaler_fsr = false,
             ngx_proxy = false, extra_pass = false, motion = false, fg_repeat = false, painted = false, depthless = false, rov = false, gauge_source = false, alpha_only = false, recreate = false, strong_sun = false, mild_sun = false, amber = false, gated = false, occluder_test = false;
         for (int i = 1; i < argc; ++i) {
             fsr |= !std::strcmp(argv[i], "--fsr"); vr |= !std::strcmp(argv[i], "--vr"); screen_t0 |= !std::strcmp(argv[i], "--screen-t0");
-            reload |= !std::strcmp(argv[i], "--reload"); hotpatch |= !std::strcmp(argv[i], "--hotpatch"); bench |= !std::strcmp(argv[i], "--bench");
+            reload |= !std::strcmp(argv[i], "--reload"); warp |= !std::strcmp(argv[i], "--warp"); track |= !std::strcmp(argv[i], "--track"); hotpatch |= !std::strcmp(argv[i], "--hotpatch"); bench |= !std::strcmp(argv[i], "--bench");
             nested |= !std::strcmp(argv[i], "--nested");
             extra_pass |= !std::strcmp(argv[i], "--extra-pass");
             fg_repeat |= !std::strcmp(argv[i], "--fg-repeat");
@@ -372,7 +372,9 @@ int main(int argc, char** argv) {
         const auto reference_vs = vr ? load(here / "reference_vr_vs_eye0.cso") : vs, reference_vs_eye1 = vr ? load(here / "reference_vr_vs_eye1.cso") : vs;
 
         ComPtr<IDXGIFactory6> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-        ComPtr<IDXGIAdapter1> adapter; check(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
+        ComPtr<IDXGIAdapter1> adapter;
+        // --warp: Windows' software GPU. Its descriptors are 64 bytes, like Intel's newer GPUs' (32 on NVIDIA and AMD).
+        check(warp ? factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)) : factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
         if (reload) { // like OptiScaler at startup: a device created and released before the sim's own
             ComPtr<ID3D12Device> early; check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&early)));
             early.Reset();
@@ -1698,6 +1700,16 @@ int main(int argc, char** argv) {
             transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             if (vr) transition(list.Get(), eye_colour.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             if (call + 1 == views) transition(list.Get(), scene.Get(), vr ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (warp && &f != &frames[0]) { // the software GPU takes very long over the composite pass: whether the screens are found and drawn is enough, before it runs
+                std::ifstream log_file(here / "glass-cockpit-dlss-fix.log", std::ios::binary);
+                const std::string text((std::istreambuf_iterator<char>(log_file)), {});
+                const bool tracked = text.find("milestone screen texture found through descriptor tracking") != std::string::npos;
+                const bool found = text.find("descriptor_size=64") != std::string::npos && text.find("milestone first cockpit screen recorded") != std::string::npos &&
+                    text.find("milestone first overlay frame drawn") != std::string::npos && (!track || tracked);
+                std::printf("64-byte descriptors: screens %s\n%s\n", found ? "found and drawn" : "NOT found", found ? "ALL PASSED" : "FAILED");
+                std::fflush(stdout);
+                TerminateProcess(GetCurrentProcess(), found ? 0 : 1);
+            }
             submit();
 
             // Compare with the current reference; "ghost" = what the fake DLSS output alone would show.

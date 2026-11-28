@@ -706,16 +706,18 @@ template <class T> bool hook(void* target, void* detour, T& original) {
 // ---------------------------------------------------------------------------------------------------------------
 // Display texture identification: compare descriptor bytes at the draw's t1 slot with SRVs of known
 // render-target textures (verified identical after CopyDescriptors on NVIDIA, see tests/descriptor_bytes_check.cpp).
-struct Signature { std::array<uint8_t, 32> bytes{}; bool operator==(const Signature&) const = default; };
+// Up to 64 bytes: 32 on NVIDIA and AMD, 64 on Intel's newer GPUs (Arc 140T). The rest stays zero.
+struct Signature { std::array<uint8_t, 64> bytes{}; bool operator==(const Signature&) const = default; };
 struct SignatureHash { size_t operator()(const Signature& s) const { return std::hash<std::string_view>{}({reinterpret_cast<const char*>(s.bytes.data()), s.bytes.size()}); } };
 struct Texture { ID3D12Resource* resource = nullptr; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
 std::shared_mutex textures_mutex;
 std::unordered_map<Signature, Texture, SignatureHash> signatures;
 std::unordered_set<ID3D12Resource*> known_textures;
 std::array<std::atomic<ID3D12Resource*>, slot_count> slot_resources{};
+UINT descriptor_size = 0;
 std::string hex(const Signature& s) {
-    char text[65]{};
-    for (size_t i = 0; i < 32; ++i) snprintf(text + i * 2, 3, "%02x", s.bytes[i]);
+    char text[129]{};
+    for (size_t i = 0; i < std::min<size_t>(descriptor_size, s.bytes.size()); ++i) snprintf(text + i * 2, 3, "%02x", s.bytes[i]);
     return text;
 }
 // Each slot's texture size (width << 32 | height), for the log: after the slot took it, the texture itself is only read
@@ -734,7 +736,6 @@ std::array<std::atomic<uint64_t>, slot_count> slot_meshes{};
 std::array<std::atomic<bool>, slot_count> slot_matched{}; // from the last readback of the brightness match
 std::atomic<uint64_t> present_count{0};
 std::mutex slots_mutex;
-UINT descriptor_size = 0;
 
 // Painted screens: the views of virtual paintings (screen texture candidates with a full mip chain), read without a lock
 // on every look at a painted-screen candidate's draw: an immutable snapshot, replaced on change (rare: when an aircraft
@@ -884,6 +885,7 @@ void forget_painting_copy(ID3D12Resource* painting) {
 // never writes the same descriptors from two threads at once (D3D12 rule), so neither do the mirrors.
 std::atomic<bool> track_descriptors{false};
 bool force_tracking = false; // offline test: identify textures by tracking only
+bool software_gpu = false; // offline test: the software GPU as the sim's
 struct MirrorHeap { uintptr_t start = 0, end = 0; std::unique_ptr<std::atomic<uint32_t>[]> ids; };
 struct HeapRange { uintptr_t start = 0, end = 0; std::atomic<uint32_t>* ids = nullptr; };
 struct HeapSnapshot { std::vector<HeapRange> heaps; }; // sorted by start, never changed once published; in one block, so a
@@ -1373,6 +1375,17 @@ void install_d3d12_hooks(ID3D12Device* device);
 void install_dxgi_hooks(IUnknown* factory);
 void install_upscaler_hooks();
 
+// What the fix attaches to the sim's textures and command lists goes under an ID of this copy of the fix's own. Under one
+// fixed ID, a second copy in the process (the standalone and the add-on both installed) replaced the first one's: the first
+// took every texture for destroyed the moment the second saw it and forgot it ("texture_not_recognised" for all screens),
+// and each could be handed the other's command list state.
+GUID own_id(GUID id) {
+    static const char anchor = 0; // at another address in every copy
+    const auto address = reinterpret_cast<uintptr_t>(&anchor);
+    for (int i = 0; i < 8; ++i) id.Data4[i] ^= uint8_t(address >> (i * 8));
+    return id;
+}
+
 // The fix's own D3D12 calls (the map draw, its views, the compute passes, captures) go through the same hooked
 // functions: they pass straight through while this is set on the calling thread.
 thread_local int internal_calls = 0;
@@ -1412,8 +1425,27 @@ bool integrated(ID3D12Device* device) {
     D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
     return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))) && architecture.UMA;
 }
-void device_created(ID3D12Device* native) noexcept try {
+// The runtime's own device behind another mod's wrapper. A mod that hooked device creation before the fix (ReShade, with
+// the standalone as winmm.dll) hands its wrapper to the fix's hook. Followed there, the sim's calls carry the wrapper's
+// own descriptor handles, which point at no memory: no screen texture could be read ("descriptor_unreadable"). A fence is
+// the runtime's own also when made through the wrapper, and knows the device it really belongs to.
+ComPtr<ID3D12Device> runtime_device(ID3D12Device* device) {
+    ComPtr<ID3D12Device> current = device;
+    Internal internal;
+    for (int depth = 0; depth < 4; ++depth) { // wrappers can be stacked
+        ComPtr<ID3D12Fence> fence;
+        ComPtr<ID3D12Device> inner;
+        if (FAILED(current->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || FAILED(fence->GetDevice(IID_PPV_ARGS(&inner))) ||
+            inner == current || !same_adapter(inner.Get(), current.Get())) break;
+        current = inner;
+    }
+    return current;
+}
+void device_created(ID3D12Device* created) noexcept try {
     std::lock_guard lock(device_mutex);
+    const auto runtime = runtime_device(created);
+    ID3D12Device* const native = runtime.Get();
+    if (native != created) LOG_ONCE("note the sim's Direct3D device came through another mod's wrapper: the fix follows the runtime's own device behind it");
     if (native == main_device) return; // the same device again: D3D12 keeps one device per adapter
     // A device on another GPU after the sim's (e.g. a helper on a laptop's integrated GPU) is not the sim's. The
     // exception: a device on an integrated GPU can also come before the sim's, and the sim's own on the discrete GPU
@@ -1451,7 +1483,7 @@ void device_created(ID3D12Device* native) noexcept try {
         gpu_nvidia = adapter_desc.VendorId == 0x10de;
         gpu_known = true;
     }
-    if (software || size > 32 || (descriptor_size && descriptor_size != size && !replacing)) {
+    if ((software && !software_gpu) || size > sizeof(Signature::bytes) || (descriptor_size && descriptor_size != size && !replacing)) {
         log("device_ignored native=%p software=%d descriptor_size=%u", native, software, size);
         return;
     }
@@ -1576,7 +1608,7 @@ struct __declspec(uuid("5C0E6A2D-3B1F-4E8A-9D47-0F2B8C61A3E9")) ReleaseNotifier 
 };
 void notify_on_destroy(ID3D12Resource* native) {
     auto notifier = new ReleaseNotifier(native);
-    if (FAILED(native->SetPrivateDataInterface(__uuidof(ReleaseNotifier), notifier))) notifier->attached = false;
+    if (FAILED(native->SetPrivateDataInterface(own_id(__uuidof(ReleaseNotifier)), notifier))) notifier->attached = false;
     notifier->Release(); // the texture holds the only reference now
 }
 
@@ -1587,7 +1619,7 @@ void view_created(ID3D12Resource* native, const D3D12_SHADER_RESOURCE_VIEW_DESC*
     // A default view (no view description) shows the texture as it is.
     if (!native || (view && view->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D && view->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY)) return;
     auto state = main_state;
-    if (!state || !state->scratch || descriptor_size > 32) return;
+    if (!state || !state->scratch || descriptor_size > sizeof(Signature::bytes)) return;
     const auto r = native->GetDesc();
     if (r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && handle.ptr) {
         Signature d{};
@@ -1686,7 +1718,7 @@ ListState* add_list(ID3D12GraphicsCommandList* list) {
     if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && device.Get() == main_device) state->device = main_state;
     state->generation = generation;
     // The upscaler hooks find a list's state through this, also when another mod hands them its own wrapper of the list.
-    list->SetPrivateData(__uuidof(ListState), sizeof(state), &state);
+    list->SetPrivateData(own_id(__uuidof(ListState)), sizeof(state), &state);
     size_t i = list_slot(list);
     while (list_table[i].list.load(std::memory_order_relaxed)) i = (i + 1) & (list_table_size - 1);
     list_table[i].state.store(state, std::memory_order_release);
@@ -1727,7 +1759,7 @@ void list_created(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12P
     auto state = list_entry(list);
     if (!state) return;
     restart(*state, device == main_device ? main_state : nullptr, initial);
-    list->SetPrivateData(__uuidof(ListState), sizeof(state), &state); // a new list object at an old list's address has none yet
+    list->SetPrivateData(own_id(__uuidof(ListState)), sizeof(state), &state); // a new list object at an old list's address has none yet
 }
 // A list reset to record again: nothing bound.
 void list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial) {
@@ -2760,6 +2792,7 @@ DXGI_FORMAT depth_srv_format(DXGI_FORMAT format) {
     }
 }
 void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept;
+void check_duplicate();
 
 
 void composite_dlss(ID3D12GraphicsCommandList* supplied, const NVSDK_NGX_Parameter* params) noexcept try {
@@ -3236,10 +3269,12 @@ void capture_flush(uint64_t now) {
 
 void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept try {
     CpuScope scope(cpu_composite);
+    static std::once_flag duplicate_checked;
+    std::call_once(duplicate_checked, check_duplicate);
     if (duplicate_fix.load(std::memory_order_relaxed)) return;
     // The list's state, also when the upscaler was handed another mod's wrapper of it (the wrapper passes private data on).
     ListState* state = nullptr; UINT size = sizeof(state);
-    if (FAILED(supplied->GetPrivateData(__uuidof(ListState), &size, &state)) || size != sizeof(state) || !state) state = list_state(supplied);
+    if (FAILED(supplied->GetPrivateData(own_id(__uuidof(ListState)), &size, &state)) || size != sizeof(state) || !state) state = list_state(supplied);
     if (!state || !state->device) {
         note(stats.composite_skipped, "upscaler_command_list_unknown (the upscaler ran on a command list the fix has not seen)"); return;
     }
@@ -4446,16 +4481,22 @@ void painting_readbacks(bool gpu_done) noexcept try {
     }
 } catch (...) {}
 
+// The standalone with the add-on installed too: the add-on runs. Looked at before the first time this copy would draw
+// (ReShade has loaded its add-ons by then), or both would draw on the screens until the next periodic check.
+void check_duplicate() {
+    if (reshade_addon || duplicate_fix || !GetModuleHandleW(L"glass-cockpit-dlss-fix.addon64")) return;
+    if (duplicate_fix.exchange(true)) return;
+    log("WARNING the ReShade add-on version of this fix (glass-cockpit-dlss-fix.addon64) is installed too: this copy stays off. Remove one of them");
+}
+
 // Every 10 s: what is missing, in plain words (status file and log), and the counters when they changed.
 void periodic_checks(uint64_t now) {
     scan_modules();
-    if (!reshade_addon && !duplicate_fix && GetModuleHandleW(L"glass-cockpit-dlss-fix.addon64")) {
-        duplicate_fix = true;
-        log("WARNING the ReShade add-on version of this fix (glass-cockpit-dlss-fix.addon64) is installed too: this copy stays off. Remove one of them");
-    }
-    // A second copy of the standalone (under another of its names) stays off by itself (start); say so once.
+    check_duplicate();
+    // A second copy of the standalone (under another of its names) stays off by itself (start), and so does the standalone
+    // next to the add-on (check_duplicate); say so once. Only in the standalone's own log before, which nobody sent.
     static bool other_copy_logged = false;
-    if (!reshade_addon && !other_copy_logged) {
+    if (!other_copy_logged) {
         HMODULE self = nullptr, modules[1024];
         DWORD bytes = 0;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&periodic_checks), &self);
@@ -4464,7 +4505,8 @@ void periodic_checks(uint64_t now) {
                 if (modules[i] == self || !GetProcAddress(modules[i], "GlassFixSettingsWindow")) continue;
                 wchar_t other[MAX_PATH]{};
                 GetModuleFileNameW(modules[i], other, MAX_PATH);
-                log("WARNING the standalone version of this fix is installed twice (also as %ls): only the first one loaded runs. Remove the other one", other);
+                if (reshade_addon) log("WARNING the standalone version of this fix is installed too (%ls): it stays off, this add-on runs. Remove one of them", other);
+                else log("WARNING the standalone version of this fix is installed twice (also as %ls): only the first one loaded runs. Remove the other one", other);
                 other_copy_logged = true;
                 break;
             }
@@ -5241,6 +5283,7 @@ bool start(void* self_module, void* reshade_module) noexcept try {
     std::error_code error;
     fixture_host = std::filesystem::exists(fixture_directory / L"fixture_ps.cso", error);
     force_tracking = fixture_host && wcsstr(GetCommandLineW(), L"--track");
+    software_gpu = fixture_host && wcsstr(GetCommandLineW(), L"--warp");
     if (fixture_host) {
         auto hash_file = [](const std::filesystem::path& path) {
             std::ifstream file(path, std::ios::binary);
