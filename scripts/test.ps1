@@ -26,6 +26,11 @@ try {
     # Screen textures identified by descriptor tracking only (how AMD/Intel GPUs run).
     & .\FlightSimulator2024.exe --track
     if ($LASTEXITCODE) { throw "Offline descriptor tracking test failed ($LASTEXITCODE)" }
+    # 64-byte descriptors (Intel's newer GPUs; here Windows' software GPU), found by their bytes and by tracking.
+    & .\FlightSimulator2024.exe --warp
+    if ($LASTEXITCODE) { throw "Offline 64-byte descriptor test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --warp --track
+    if ($LASTEXITCODE) { throw "Offline 64-byte descriptor tracking test failed ($LASTEXITCODE)" }
     # A virtual painting drawn by a translucent material the fix doesn't know (Fenix A320 readouts, "FCU readouts: New").
     & .\FlightSimulator2024.exe --painted
     if ($LASTEXITCODE) { throw "Offline painted screen test failed ($LASTEXITCODE)" }

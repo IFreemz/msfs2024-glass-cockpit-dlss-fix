@@ -636,16 +636,18 @@ template <class T> bool hook(void* target, void* detour, T& original) {
 // ---------------------------------------------------------------------------------------------------------------
 // Display texture identification: compare descriptor bytes at the draw's t1 slot with SRVs of known
 // render-target textures (verified identical after CopyDescriptors on NVIDIA, see tests/descriptor_bytes_check.cpp).
-struct Signature { std::array<uint8_t, 32> bytes{}; bool operator==(const Signature&) const = default; };
+// Up to 64 bytes: 32 on NVIDIA and AMD, 64 on Intel's newer GPUs (Arc 140T). The rest stays zero.
+struct Signature { std::array<uint8_t, 64> bytes{}; bool operator==(const Signature&) const = default; };
 struct SignatureHash { size_t operator()(const Signature& s) const { return std::hash<std::string_view>{}({reinterpret_cast<const char*>(s.bytes.data()), s.bytes.size()}); } };
 struct Texture { ID3D12Resource* resource = nullptr; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
 std::shared_mutex textures_mutex;
 std::unordered_map<Signature, Texture, SignatureHash> signatures;
 std::unordered_set<ID3D12Resource*> known_textures;
 std::array<std::atomic<ID3D12Resource*>, slot_count> slot_resources{};
+UINT descriptor_size = 0;
 std::string hex(const Signature& s) {
-    char text[65]{};
-    for (size_t i = 0; i < 32; ++i) snprintf(text + i * 2, 3, "%02x", s.bytes[i]);
+    char text[129]{};
+    for (size_t i = 0; i < std::min<size_t>(descriptor_size, s.bytes.size()); ++i) snprintf(text + i * 2, 3, "%02x", s.bytes[i]);
     return text;
 }
 // Each slot's texture size (width << 32 | height), for the log: after the slot took it, the texture itself is only read
@@ -664,7 +666,6 @@ std::array<std::atomic<uint64_t>, slot_count> slot_meshes{};
 std::array<std::atomic<bool>, slot_count> slot_matched{}; // from the last readback of the brightness match
 std::atomic<uint64_t> present_count{0};
 std::mutex slots_mutex;
-UINT descriptor_size = 0;
 
 // Painted screens: the views of virtual paintings (screen texture candidates with a full mip chain), read without a lock
 // on every look at a painted-screen candidate's draw: an immutable snapshot, replaced on change (rare: when an aircraft
@@ -807,6 +808,7 @@ void forget_painting_copy(ID3D12Resource* painting) {
 // never writes the same descriptors from two threads at once (D3D12 rule), so neither do the mirrors.
 std::atomic<bool> track_descriptors{false};
 bool force_tracking = false; // offline test: identify textures by tracking only
+bool software_gpu = false; // offline test: the software GPU as the sim's
 struct MirrorHeap { uintptr_t start = 0, end = 0; std::unique_ptr<std::atomic<uint32_t>[]> ids; };
 struct HeapRange { uintptr_t start = 0, end = 0; std::atomic<uint32_t>* ids = nullptr; };
 struct HeapSnapshot { std::vector<HeapRange> heaps; }; // sorted by start, never changed once published; in one block, so a
@@ -1290,7 +1292,7 @@ void on_init_device(api::device* device) {
         gpu_nvidia = adapter_desc.VendorId == 0x10de;
         gpu_known = true;
     }
-    if (software || size > 32 || (descriptor_size && descriptor_size != size && !replacing)) {
+    if ((software && !software_gpu) || size > sizeof(Signature::bytes) || (descriptor_size && descriptor_size != size && !replacing)) {
         log("device_ignored native=%p software=%d descriptor_size=%u", native, software, size);
         return;
     }
@@ -1417,7 +1419,7 @@ void on_init_view(api::device* device, api::resource resource, api::resource_usa
         (desc.type != api::resource_view_type::unknown && desc.type != api::resource_view_type::texture_2d &&
          desc.type != api::resource_view_type::texture_2d_array)) return;
     auto state = device->get_private_data<DeviceState>();
-    if (!state || !state->scratch || descriptor_size > 32) return;
+    if (!state || !state->scratch || descriptor_size > sizeof(Signature::bytes)) return;
     const auto r = device->get_resource_desc(resource);
     if (r.type == api::resource_type::texture_2d && view.handle) {
         Signature d{};
@@ -1495,17 +1497,25 @@ void on_destroy_resource(api::device*, api::resource resource) {
     for (auto& slot : slot_resources) { auto expected = native; slot.compare_exchange_strong(expected, nullptr); }
 }
 
+// What the add-on attaches to the sim's command lists goes under an ID of its own: under the fixed one, the standalone
+// installed at the same time replaced it with its own (another kind of pointer), and each could be handed the other's.
+GUID own_id(GUID id) {
+    static const char anchor = 0; // at another address in every copy
+    const auto address = reinterpret_cast<uintptr_t>(&anchor);
+    for (int i = 0; i < 8; ++i) id.Data4[i] ^= uint8_t(address >> (i * 8));
+    return id;
+}
 void on_init_list(api::command_list* list) {
     auto device = list->get_device()->get_private_data<DeviceState>();
     if (!device) return;
     auto state = list->create_private_data<ListState>();
     state->list = list; state->device = device; state->generation = generation; state->recording = ++list_recordings;
     auto native = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
-    native->SetPrivateData(__uuidof(ListState), sizeof(list), &list);
+    native->SetPrivateData(own_id(__uuidof(ListState)), sizeof(list), &list);
 }
 void on_destroy_list(api::command_list* list) {
     if (!list->get_private_data<ListState>()) return;
-    reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native())->SetPrivateData(__uuidof(ListState), 0, nullptr);
+    reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native())->SetPrivateData(own_id(__uuidof(ListState)), 0, nullptr);
     list->destroy_private_data<ListState>();
 }
 void on_reset_list(api::command_list* list) {
@@ -2940,7 +2950,7 @@ void capture_flush(uint64_t now) {
 void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept try {
     CpuScope scope(cpu_composite);
     api::command_list* list = nullptr; UINT size = sizeof(list);
-    if (FAILED(supplied->GetPrivateData(__uuidof(ListState), &size, &list)) || size != sizeof(list) || !list) {
+    if (FAILED(supplied->GetPrivateData(own_id(__uuidof(ListState)), &size, &list)) || size != sizeof(list) || !list) {
         note(stats.composite_skipped, "upscaler_command_list_unknown (the upscaler ran on a command list ReShade did not report)"); return;
     }
     auto state = list->get_private_data<ListState>();
@@ -3995,6 +4005,18 @@ void on_present(api::effect_runtime* runtime) {
     install_ngx_proxies();
     install_ffx();
     scan_modules();
+    // The standalone next to this add-on stays off by itself, but only said so in its own log.
+    static bool standalone_logged = false;
+    HMODULE modules[1024];
+    DWORD bytes = 0;
+    if (!standalone_logged && EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes))
+        for (DWORD i = 0; i < std::min<DWORD>(bytes / sizeof(HMODULE), 1024) && !standalone_logged; ++i) {
+            if (!GetProcAddress(modules[i], "GlassFixSettingsWindow")) continue;
+            wchar_t other[MAX_PATH]{};
+            GetModuleFileNameW(modules[i], other, MAX_PATH);
+            log("WARNING the standalone version of this fix is installed too (%ls): it stays off, this add-on runs. Remove one of them", other);
+            standalone_logged = true;
+        }
     {
         // DLSS calls that stop reaching the fix while the sim keeps drawing cockpit screens: DLSS turned off in the sim,
         // or another mod took over the DLSS call.
@@ -4289,6 +4311,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     std::error_code error;
     const bool fixture = std::filesystem::exists(fixture_directory / L"fixture_ps.cso", error);
     force_tracking = fixture && wcsstr(GetCommandLineW(), L"--track");
+    software_gpu = fixture && wcsstr(GetCommandLineW(), L"--warp");
     if (fixture) {
         auto hash_file = [](const std::filesystem::path& path) {
             std::ifstream file(path, std::ios::binary);
