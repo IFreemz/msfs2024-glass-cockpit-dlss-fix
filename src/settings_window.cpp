@@ -75,7 +75,7 @@ enum Id : int {
     id_glass, id_reset_advanced,
     id_occlusion, id_painted, id_stable, id_full_size, id_seam, id_calm, id_dark, id_soft, id_temporal,
     id_edge_trim, id_detail_clamp, id_edge_fade, id_angle, id_edge_stretch, id_reset_experimental,
-    id_pixel_probe, id_screen_probe, id_capture, id_log_folder, id_copy_report, id_settings_file, id_website, id_jason,
+    id_pixel_probe, id_screen_probe, id_performance, id_capture, id_log_folder, id_copy_report, id_settings_file, id_website, id_jason,
 };
 enum class Kind { toggle, slider, button, header, link };
 struct Widget { Id id; Kind kind; RECT rect; RECT track{}; int max = 0; const wchar_t* tip = nullptr; };
@@ -98,6 +98,8 @@ std::wstring help_note; // a message about the hotkey, shown in the help panel u
 
 const wchar_t* const default_help = L"Hover over an option to see what it does. Changes apply instantly and are saved to glass-cockpit-dlss-fix.ini.";
 const wchar_t* const tip_enabled = L"Turns the fix on and off, e.g. to compare with the sim's own picture (also with its hotkey).";
+const wchar_t* const tip_performance = L"Switches the fix on and off in turn for about 100 seconds and measures the sim's frame times with and without it. Look at "
+    L"the screens, keep the view still and don't pause. The numbers are in the log. A frame rate limit or vsync hides any difference.";
 const wchar_t* const tip_bug_reports = L"Tools for a bug report: pictures of the screens, the logs and a short report of what the fix is doing.";
 const wchar_t* const tip_smoothing = L"Smooths stair steps and shimmer on thin lines, like DLSS did. 0 = sharpest, 35 = default, 50 = like DLSS.";
 const wchar_t* const tip_extra = L"Lets Line smoothing go up to 100 % for stubborn shimmer (e.g. in VR). Above 50 the whole screen picture gets softer than with DLSS alone.";
@@ -364,10 +366,11 @@ void paint(HWND hwnd, HDC target) {
             p.button(id_log_folder, L"Open log folder", lx + 16 + bw + 8, y + 32, bw, 30, tip_log);
             p.button(id_copy_report, L"Copy report", lx + 16, y + 68, bw, 30, tip_report);
             p.button(id_settings_file, L"Settings file", lx + 16 + bw + 8, y + 68, bw, 30, tip_settings);
-            p.button(id_pixel_probe, L"Pixel probe", lx + 16, y + 104, bw, 30, tip_pixel_probe);
-            p.button(id_screen_probe, L"Screen probe", lx + 16 + bw + 8, y + 104, bw, 30, tip_screen_probe);
+            p.button(id_pixel_probe, L"Pixel probe", lx + 16, y + 104, 92, 30, tip_pixel_probe);
+            p.button(id_screen_probe, L"Screen probe", lx + 16 + 100, y + 104, 100, 30, tip_screen_probe);
+            p.button(id_performance, L"Performance test", lx + 16 + 208, y + 104, lw - 32 - 208, 30, tip_performance);
             text(scale(lx + 16), scale(y + 138), scale(lw - 32), scale(18),
-                status.capture.empty() ? L"Attach the capture's .zip, or both logs, to the bug report." : wide(status.capture), small_font, muted);
+                !status.performance.empty() ? wide(status.performance) : status.capture.empty() ? L"Attach the capture's .zip, or both logs, to the bug report." : wide(status.capture), small_font, muted);
         }
         y += (bug_reports_open ? bug_reports_h : 36) + 8;
         section(id_advanced, advanced_open, advanced_h, L"ADVANCED (TROUBLESHOOTING)", tip_advanced);
@@ -512,6 +515,7 @@ void click(HWND hwnd, Id id) {
     case id_reset_experimental: glass::set_experimental({}, nullptr); break;
     case id_capture: glass::request_capture(); break;
     case id_pixel_probe: glass::request_pixel_probe(); help_note = L"Pixel probe done: the draws are in the log."; break;
+    case id_performance: glass::request_performance_test(); help_note = L"Performance test running for about 100 seconds: look at the screens, keep the view still and don't pause."; break;
     case id_screen_probe: glass::request_screen_probe(); help_note = L"Screen probe running for about 10 seconds: keep the screens in view."; break;
     case id_log_folder: {
         const std::wstring arguments = L"/select,\"" + status.log_path + L"\"";
@@ -593,7 +597,7 @@ std::string shown_state() {
     snprintf(buffer, sizeof(buffer), "%d%d%d%d%d %d %d %u %u %u|%d%d%d%d%d%d%d%d%d %d %d %d %d %d|", status.active, status.enabled, status.tint, status.extra_smoothing,
         status.jitter_positive, status.line_smoothing, status.glass_strength, status.hotkeys[0], status.hotkeys[1], status.hotkeys[2], e.occlusion_check, e.painted_screens, e.stable_edges, e.full_size,
         e.seam_fix, e.calm_glass, e.dark_screens, e.soft_smoothing, e.temporal_aa, e.edge_trim, e.detail_clamp, e.edge_fade, e.angle_softening, e.edge_stretch);
-    return buffer + glass::status_summary(status) + "|" + status.capture;
+    return buffer + glass::status_summary(status) + "|" + status.capture + "|" + status.performance;
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {

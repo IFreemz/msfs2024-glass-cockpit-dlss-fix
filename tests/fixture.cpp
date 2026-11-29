@@ -256,12 +256,12 @@ int main(int argc, char** argv) {
     try {
         const auto here = std::filesystem::path(argv[0]).parent_path();
         require(LoadLibraryW((here / L"_nvngx.dll").c_str()) != nullptr, "fake _nvngx.dll missing");
-        bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, churn = false, zoom_out = false, optiscaler_fsr = false,
+        bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, churn = false, zoom_out = false, performance = false, late = false, optiscaler_fsr = false,
             ngx_proxy = false, extra_pass = false, motion = false, fg_repeat = false, painted = false, depthless = false, rov = false, gauge_source = false, alpha_only = false, recreate = false, strong_sun = false, mild_sun = false, amber = false, gated = false, occluder_test = false;
         for (int i = 1; i < argc; ++i) {
             fsr |= !std::strcmp(argv[i], "--fsr"); vr |= !std::strcmp(argv[i], "--vr"); screen_t0 |= !std::strcmp(argv[i], "--screen-t0");
             reload |= !std::strcmp(argv[i], "--reload"); warp |= !std::strcmp(argv[i], "--warp"); track |= !std::strcmp(argv[i], "--track"); hotpatch |= !std::strcmp(argv[i], "--hotpatch"); bench |= !std::strcmp(argv[i], "--bench");
-            nested |= !std::strcmp(argv[i], "--nested"); churn |= !std::strcmp(argv[i], "--churn"); zoom_out |= !std::strcmp(argv[i], "--zoom-out");
+            nested |= !std::strcmp(argv[i], "--nested"); churn |= !std::strcmp(argv[i], "--churn"); zoom_out |= !std::strcmp(argv[i], "--zoom-out"); performance |= !std::strcmp(argv[i], "--performance"); late |= !std::strcmp(argv[i], "--late");
             extra_pass |= !std::strcmp(argv[i], "--extra-pass");
             fg_repeat |= !std::strcmp(argv[i], "--fg-repeat");
             optiscaler_fsr |= !std::strcmp(argv[i], "--optiscaler-fsr");
@@ -1050,6 +1050,12 @@ int main(int argc, char** argv) {
                 // it stands still and the upscaler's picture is the ideal one.
                 frames.push_back({sun_names[k], 0, true, true, sun_jitters[k % 8][0], sun_jitters[k % 8][1], mild_sun ? 40u : UINT(48 + 8 * k), 0.06f, 0.6f, true,
                     mild_sun ? Frame::perfect : Frame::previous, k < 4 ? Frame::info : Frame::quality, sun_level * (1 + 0.1f * std::sin(k * 2.9f))});
+        // --late: the fix's passes aren't compiled yet in the first two frames, with the screen elsewhere: both stay the upscaler's,
+        // and nothing of them may show once the passes are ready (the fix draws from the third frame on).
+        if (late) {
+            for (int k = 0; k < 2; ++k) { frames[size_t(k)].camera = 1; frames[size_t(k)].check = Frame::untouched; }
+            frames[2].prefill = frames[3].prefill = Frame::magenta;
+        }
         // --zoom-out: the screen large for a while, then small: light on its glass far stronger than its thin text (the share of
         // the picture the text explains falls from about a quarter to a few percent), which must not lose it. The upscaler's
         // picture is magenta, so every pixel drawn counts.
@@ -1669,7 +1675,10 @@ int main(int argc, char** argv) {
                 frames.push_back({still_names[k - 1].c_str(), 0, true, true, (k % 2 ? 0.2f : -0.3f), (k % 3 ? -0.25f : 0.35f), 40, 0.06f, 0.6f, true,
                     Frame::perfect, k <= 20 ? Frame::quality : k >= 52 ? Frame::untouched : Frame::info});
         }
+        const auto hold_passes = reinterpret_cast<void (*)(int)>(GetProcAddress(addon, "GlassFixHoldPasses"));
+        require(hold_passes != nullptr, "exports missing");
         for (const auto& f : frames) {
+            if (late) hold_passes(&f < &frames[2]);
             set_jitter(f.jitter_positive);
             if (!std::strcmp(f.name, "warmup2")) Sleep(1500); // let the background PSO compile finish
             if (gauge_source) painting_readbacks(); // the copies of the frames before (the GPU is done with them: no presents here)
@@ -1929,6 +1938,43 @@ int main(int argc, char** argv) {
         if (hotpatch) {
             std::printf("redirected DLSS: the other mod's handler ran %u times\n", mfg_handler_calls);
             all_passed = all_passed && mfg_handler_calls > 0;
+        }
+        // --performance: the performance test with short phases, over upscaler calls with a new jitter each (real frames),
+        // every third one repeated (frame generation).
+        if (performance) {
+            require(!vr && !fsr, "--performance is flat DLSS only");
+            const auto test = reinterpret_cast<const char* (*)(int, int)>(GetProcAddress(addon, "GlassFixPerformanceTest"));
+            require(test != nullptr, "exports missing");
+            transition(list.Get(), scene.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            submit();
+            test(200, 500);
+            std::string text;
+            const ULONGLONG from = GetTickCount64();
+            for (int k = 0; GetTickCount64() - from < 30000; ++k) {
+                ngx.jitter_x = 0.013f * float(k % 17) - 0.1f; ngx.jitter_y = 0.011f * float(k % 13) - 0.07f;
+                require(evaluate(list.Get(), nullptr, &ngx, nullptr) == NVSDK_NGX_Result_Success, "evaluate failed");
+                if (k % 3 == 0) require(evaluate(list.Get(), nullptr, &ngx, nullptr) == NVSDK_NGX_Result_Success, "evaluate (repeat) failed");
+                submit();
+                Sleep(4);
+                text = test(0, 0);
+                if (text.starts_with("Performance test done") || text.starts_with("Performance test stopped")) break;
+            }
+            // Its lines in the log: six measured parts with about 4 upscaler calls per 3 frames, and the result.
+            // (The add-on's has a number in its name when the standalone, installed too, holds the usual one.)
+            int parts = 0, results = 0, plausible = 0;
+            for (const auto& name : {std::string("glass-cockpit-dlss-fix.log"), "glass-cockpit-dlss-fix-" + std::to_string(GetCurrentProcessId()) + ".log"}) {
+                std::ifstream log(here / name);
+                for (std::string l; std::getline(log, l);) {
+                    parts += l.find("performance test ") != std::string::npos && l.find("/6 fix=") != std::string::npos;
+                    results += l.find("performance test result:") != std::string::npos;
+                    double calls = 0;
+                    if (const auto at = l.find("upscaler_calls_per_frame="); at != std::string::npos && sscanf_s(l.c_str() + at, "upscaler_calls_per_frame=%lf", &calls) == 1)
+                        plausible += calls > 1.25 && calls < 1.42;
+                }
+            }
+            std::printf("performance test: \"%s\", in the log %d parts (%d with the right calls per frame) and %d results\n", text.c_str(), parts, plausible, results);
+            all_passed = all_passed && text.starts_with("Performance test done") && parts == 6 && plausible == 6 && results == 1;
         }
         std::printf(all_passed ? "ALL PASSED\n" : "FAILED\n");
         return all_passed ? 0 : 1;

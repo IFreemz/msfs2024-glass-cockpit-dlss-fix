@@ -143,6 +143,7 @@ std::string status_text(const Status& s) {
             "Settings: glass-cockpit-dlss-fix.ini in this folder";
     text += s.addon ? ", or the Glass Cockpit DLSS Fix tab in the ReShade overlay.\n" : ".\n";
     if (!s.capture.empty()) text += "\nCapture: " + s.capture + "\n";
+    if (!s.performance.empty()) text += "\n" + s.performance + "\n";
     text += "\nFor bug reports, attach glass-cockpit-dlss-fix.log and glass-cockpit-dlss-fix.old.log from this folder, and the report below.\n\n";
     text += status_report(s);
     // About (GPL-3.0 section 7(b) notice, see NOTICE.md).

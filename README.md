@@ -299,7 +299,7 @@ standalone needs 1.0.4 or newer (tested by the community).
 First look at what the fix reports about itself: the add-on's tab in the ReShade menu, or the standalone's settings
 window and `glass-cockpit-dlss-fix-status.txt` next to the DLL. They show what works and what doesn't (GPU, upscaler,
 cockpit shader, screens recorded, fix drawn) and explain any problem in plain words. **Bug reports** in the tab or
-window has Copy report, Open log folder and Capture screens.
+window has Copy report, Open log folder, Capture screens and the Performance test.
 
 For something you can *see* on fixed screens (flickering edges, shimmer, lines, blur, things drawn over), first try
 the settings in [Before you report a problem: what to try](#before-you-report-a-problem-what-to-try).
@@ -310,6 +310,7 @@ the settings in [Before you report a problem: what to try](#before-you-report-a-
 |---|---|
 | The fix doesn't work at all, the tab or status file shows a problem, a screen is never fixed, a crash or freeze | **Both logs**: `glass-cockpit-dlss-fix.log` and `glass-cockpit-dlss-fix.old.log` (next to the add-on or DLL; **Open log folder** under Bug reports in the tab or the settings window). For screens that are never fixed, press **Screen probe** (under Bug reports) while looking at them first |
 | Something you can see on fixed screens: wrong or changing colours, flicker, lines, jagged or blurry edges, trails | A **capture**: with the problem visible, press **Capture screens** (under Bug reports in the tab or the settings window), keep the screens in view for a few seconds, then attach the `glass-capture-....zip` that appears next to the logs. It already contains both logs |
+| Lower frame rate, stutter, more load on the main thread with the fix | Look at the screens, keep the view still, press **Performance test** (under Bug reports in the tab or the settings window) and wait about 100 seconds: it switches the fix on and off in turn and measures the frame times. Then **both logs**. Switch off V-Sync and frame rate limits for it, or they hide any difference |
 
 Always mention which version you use (add-on or standalone), the aircraft, your DLSS/FSR mode, Frame Generation on/off
 and other mods (OptiScaler, ReShade, RenoDX, MFG unlocks, OptiShade...).
@@ -358,6 +359,10 @@ problems in plain words, e.g. no upscaler selected, or a sim update that changed
 | The Fenix A320's FCU isn't fixed with **FCU readouts: New** in its EFB | Update to 1.1.0 or newer, with Painted screens on (the default) |
 | FlightFX C750 in VR: only the backup engine display is fixed | Update to 1.1.0 or newer |
 | Standalone: the log shows only the integrated GPU on a PC that also has a graphics card | Update to 1.1.0 or newer |
+| Lower FPS than with 0.8.3, most with Frame Generation or zoomed in on a screen | Update to 1.1.1 or newer (1.0.0 to 1.1.0 did too much GPU work, and all of it again for every generated frame) |
+| A short freeze the moment the first cockpit screen appears | Update to 1.1.1 or newer |
+| AMD and Intel GPUs: the frame rate falls slowly over a long flight, or is CPU-limited with the fix | Update to 1.1.1 or newer (following the screens took older versions more and more time and memory there) |
+| Intel Arc: nothing is fixed, the log says `device_ignored ... descriptor_size=64` | Update to 1.1.1 or newer, and please say if it works there |
 | Sim freezes when a Fenix aircraft loads, with RenoDX's DLSS add-on installed | Remove `renodx-dlss.addon64`; see [Other mods](#other-mods) |
 | "Only DLSS Frame Generation is running" | Frame Generation is on but Anti-Aliasing isn't DLSS or FSR (e.g. TAA). Set Anti-Aliasing to DLSS (any mode, DLAA too) or FSR; Frame Generation can stay on |
 | Some screens of an aircraft stay normal | Look at those screens in the cockpit, press **Screen probe** under Bug reports (writes a short diagnostic to the log), then send both logs and the aircraft name |
@@ -396,7 +401,9 @@ Windows' own DLL of that name), early enough to see the device being created. Th
 standalone's hooks; the add-on will move to them once the standalone has had more testing.
 
 It works at any resolution and in any quality mode, and costs one extra draw per screen plus a few small GPU passes:
-no measurable FPS difference with the fix on or off in testing.
+about 0.3 ms of GPU time per frame on an RTX 4090 (1440p to 4K, offline test), about 0.8 ms zoomed in on a large
+display, and once per real frame with Frame Generation. To measure it on your PC, use the **Performance test** (under
+Bug reports).
 
 ## Known limitations
 

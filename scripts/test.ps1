@@ -20,6 +20,17 @@ $cases = @(
     @{ Args = @('--track'); Name = 'Offline descriptor tracking test' }
     # A mostly black screen with thin text behind strong glare, large in the view and then small (Fenix A320 upper ECAM).
     @{ Args = @('--zoom-out'); Name = 'Offline zoomed out test' }
+    # The passes without 64-bit integers and double precision (GPUs that don't have them, or whose driver refuses them).
+    @{ Args = @('--plain'); Name = 'Offline plain passes test' }
+    @{ Args = @('--fsr', '--plain'); Name = 'Offline FSR plain passes test' }
+    @{ Args = @('--vr', '--plain'); Name = 'Offline VR plain passes test' }
+    @{ Args = @('--zoom-out', '--plain'); Name = 'Offline zoomed out plain passes test' }
+    @{ Args = @('--painted', '--plain'); Name = 'Offline painted screen plain passes test' }
+    @{ Args = @('--painted', '--rov', '--source', '--alpha', '--amber', '--mild-sun', '--plain'); Name = 'Offline amber painted decal in mild sun plain passes test' }
+    # The passes still compiling when the first screens are drawn (they compile in the background).
+    @{ Args = @('--late'); Name = 'Offline late passes test' }
+    # The performance test (its thread, its numbers, the fix as it was afterwards).
+    @{ Args = @('--performance'); Name = 'Offline performance test' }
     # A long session: heaps and screen textures made and destroyed by the thousand while other threads copy descriptors.
     @{ Args = @('--churn'); Name = 'Offline long session test' }
     @{ Args = @('--churn', '--track'); Name = 'Offline long session descriptor tracking test' }

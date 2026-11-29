@@ -71,6 +71,12 @@ try {
         if ($LASTEXITCODE) { throw "Compute pass $pass failed" }
         $headers += "cs_$pass.h"
     }
+    # The passes with 64-bit integers or double precision, for GPUs without them (COMPAT in overlay.hlsl).
+    foreach ($pass in 'fit', 'solve', 'total') {
+        & $dxc -T cs_6_6 -HV 2021 -D COMPAT=1 -E $pass -WX -O3 -Fh "cs_$($pass)_plain.h" -Vn "cs_$($pass)_plain" (Join-Path $root 'src\overlay.hlsl')
+        if ($LASTEXITCODE) { throw "Compute pass $pass (plain) failed" }
+        $headers += "cs_$($pass)_plain.h"
+    }
     Set-Content -LiteralPath 'overlay_shaders.h' -Value (@('#pragma once') + ($headers | ForEach-Object { "#include `"$_`"" }))
     # Version resources (file properties in Explorer, and ReShade's add-on list: name, author, version).
     & $rc /nologo /I (Join-Path $root 'src') /I (Join-Path $sdk.FullName 'um') /I (Join-Path $sdk.FullName 'shared') /fo version.res (Join-Path $root 'src\version.rc')
@@ -78,10 +84,10 @@ try {
     & $rc /nologo /D GLASS_RESHADE_ADDON /I (Join-Path $root 'src') /I (Join-Path $sdk.FullName 'um') /I (Join-Path $sdk.FullName 'shared') /fo version_addon.res (Join-Path $root 'src\version.rc')
     if ($LASTEXITCODE) { throw 'Add-on version resource failed' }
     # The fix is compiled once and linked into both versions; only how it gets loaded differs (src\host.hpp).
-    $sources = 'glass_cockpit_dlss_fix.cpp', 'status_report.cpp', 'vtable_slots.cpp', 'dxgi_proxy.cpp', 'proxy_exports.cpp', 'settings_window.cpp', 'reshade_addon.cpp', 'status_panel.cpp' | ForEach-Object { Join-Path $root "src\$_" }
+    $sources = 'glass_cockpit_dlss_fix.cpp', 'performance.cpp', 'status_report.cpp', 'vtable_slots.cpp', 'dxgi_proxy.cpp', 'proxy_exports.cpp', 'settings_window.cpp', 'reshade_addon.cpp', 'status_panel.cpp' | ForEach-Object { Join-Path $root "src\$_" }
     & $compiler /nologo /std:c++20 /EHsc /W4 /WX /MD /O2 /permissive- /c /I $build /I (Join-Path $minhook 'include') /I $reshadeInclude /I $imgui $sources
     if ($LASTEXITCODE) { throw 'Compilation failed' }
-    $fix = 'glass_cockpit_dlss_fix.obj', 'status_report.obj', 'vtable_slots.obj', 'buffer.obj', 'hook.obj', 'trampoline.obj', 'hde64.obj'
+    $fix = 'glass_cockpit_dlss_fix.obj', 'performance.obj', 'status_report.obj', 'vtable_slots.obj', 'buffer.obj', 'hook.obj', 'trampoline.obj', 'hde64.obj'
     # The standalone's pass-through exports of version.dll and winmm.dll (src\proxy_exports.asm), for installing it under
     # those names.
     & (Join-Path (Split-Path $compiler) 'ml64.exe') /nologo /c /Fo proxy_exports_asm.obj (Join-Path $root 'src\proxy_exports.asm')
@@ -90,10 +96,10 @@ try {
     # src\dxgi.def). /NOIMPLIB: an import library named dxgi.lib here would be linked into the test host and the add-on
     # instead of the SDK's.
     Remove-Item -LiteralPath 'dxgi.lib' -ErrorAction SilentlyContinue
-    & $compiler /nologo /LD $fix dxgi_proxy.obj proxy_exports.obj proxy_exports_asm.obj settings_window.obj version.res /link /DEF:"$root\src\dxgi.def" /NOIMPLIB d3d12.lib version.lib user32.lib gdi32.lib shell32.lib ole32.lib windowscodecs.lib gdiplus.lib delayimp.lib /DELAYLOAD:gdiplus.dll /DELAYLOAD:version.dll /OUT:dxgi.dll
+    & $compiler /nologo /LD $fix dxgi_proxy.obj proxy_exports.obj proxy_exports_asm.obj settings_window.obj version.res /link /DEF:"$root\src\dxgi.def" /NOIMPLIB d3d12.lib version.lib advapi32.lib user32.lib gdi32.lib shell32.lib ole32.lib windowscodecs.lib gdiplus.lib delayimp.lib /DELAYLOAD:gdiplus.dll /DELAYLOAD:version.dll /OUT:dxgi.dll
     if ($LASTEXITCODE) { throw 'dxgi.dll link failed' }
     # ReShade add-on.
-    & $compiler /nologo /LD $fix reshade_addon.obj status_panel.obj version_addon.res /link /NOIMPLIB d3d12.lib dxgi.lib version.lib user32.lib shell32.lib ole32.lib windowscodecs.lib /OUT:glass-cockpit-dlss-fix.addon64
+    & $compiler /nologo /LD $fix reshade_addon.obj status_panel.obj version_addon.res /link /NOIMPLIB d3d12.lib dxgi.lib version.lib advapi32.lib user32.lib shell32.lib ole32.lib windowscodecs.lib /OUT:glass-cockpit-dlss-fix.addon64
     if ($LASTEXITCODE) { throw 'Add-on link failed' }
 
     if ($Test) {
