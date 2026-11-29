@@ -18,6 +18,11 @@ $cases = @(
     @{ Args = @('--vr', '--occluder'); Name = 'Offline VR occlusion test' }
     # Screen textures identified by descriptor tracking only (how AMD/Intel GPUs run).
     @{ Args = @('--track'); Name = 'Offline descriptor tracking test' }
+    # A mostly black screen with thin text behind strong glare, large in the view and then small (Fenix A320 upper ECAM).
+    @{ Args = @('--zoom-out'); Name = 'Offline zoomed out test' }
+    # A long session: heaps and screen textures made and destroyed by the thousand while other threads copy descriptors.
+    @{ Args = @('--churn'); Name = 'Offline long session test' }
+    @{ Args = @('--churn', '--track'); Name = 'Offline long session descriptor tracking test' }
     # 64-byte descriptors (Intel's newer GPUs; here Windows' software GPU), found by their bytes and by tracking.
     @{ Args = @('--warp'); Name = 'Offline 64-byte descriptor test' }
     @{ Args = @('--warp', '--track'); Name = 'Offline 64-byte descriptor tracking test' }

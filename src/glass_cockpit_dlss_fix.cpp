@@ -123,7 +123,8 @@ uint64_t shader_hash(const void* bytes, size_t size) { // FNV-1a over the byteco
 // ring_size: descriptor sets in flight, one per upscaler call. With DLSS Frame Generation the sim calls the upscaler up to
 // three times per frame, and the GPU can be several frames behind the CPU (more so with the game in the background): a set
 // must not be rewritten while the GPU may still read it.
-constexpr unsigned slot_count = 32, ring_size = 32, uav_base = 2 + slot_count, descriptors_per_frame = uav_base + 13; // + depth (t34), capture (u11), painted history (u12)
+constexpr unsigned slot_count = 32, ring_size = 32, uav_base = 2 + slot_count, descriptors_per_frame = uav_base + 14; // + depth (t34), capture (u11), painted history (u12), glass spread (u13)
+constexpr unsigned sum_banks = 32; // how often each slot's fit sums are kept (sum_banks in overlay.hlsl)
 constexpr unsigned params_per_slot = 5; // float4s per slot in the brightness match buffer (params in overlay.hlsl)
 constexpr unsigned bounds_cells = 64; // stable screen edges: cells per side of each screen texture's grid
 std::filesystem::path addon_directory; // the folder this DLL is in (the sim's): log, settings, captures
@@ -712,7 +713,8 @@ struct SignatureHash { size_t operator()(const Signature& s) const { return std:
 struct Texture { ID3D12Resource* resource = nullptr; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
 std::shared_mutex textures_mutex;
 std::unordered_map<Signature, Texture, SignatureHash> signatures;
-std::unordered_set<ID3D12Resource*> known_textures;
+// And the bytes recorded for each: without them, its destruction searched through all textures' under the lock every draw takes.
+std::unordered_map<ID3D12Resource*, std::vector<Signature>> known_textures;
 std::array<std::atomic<ID3D12Resource*>, slot_count> slot_resources{};
 UINT descriptor_size = 0;
 std::string hex(const Signature& s) {
@@ -890,10 +892,16 @@ struct MirrorHeap { uintptr_t start = 0, end = 0; std::unique_ptr<std::atomic<ui
 struct HeapRange { uintptr_t start = 0, end = 0; std::atomic<uint32_t>* ids = nullptr; };
 struct HeapSnapshot { std::vector<HeapRange> heaps; }; // sorted by start, never changed once published; in one block, so a
                                                        // search reads no memory of the heaps themselves
-std::mutex heaps_mutex;                                   // creating heaps (rare)
-std::vector<std::unique_ptr<MirrorHeap>> heap_storage;   // kept until the device goes: a copy may still be reading one
-std::vector<std::unique_ptr<HeapSnapshot>> snapshot_storage;
+std::mutex heaps_mutex;                                   // creating and destroying heaps (rare)
+auto& heap_storage = *new std::unordered_map<const std::atomic<uint32_t>*, std::unique_ptr<MirrorHeap>>; // the heaps in the snapshot, by mirror (these two: never destroyed, the runtime may release heaps after this DLL's own objects are gone)
 std::atomic<const HeapSnapshot*> heap_snapshot{nullptr};
+std::atomic<uint64_t> heap_generation{0};                 // counts the snapshots: what the threads' caches compare (the address of a freed one can come back)
+// Replaced snapshots and the mirrors of destroyed heaps: a copy on another thread may still be reading one for an instant.
+// Freed ten seconds later. They were never freed, and a destroyed heap stayed in the snapshot unless a new one took its
+// addresses: in a long session every new heap took longer to add, and every copy longer to look up.
+struct RetiredHeaps { uint64_t time = 0; std::unique_ptr<const HeapSnapshot> snapshot; std::vector<std::unique_ptr<MirrorHeap>> heaps; };
+auto& retired_heaps = *new std::deque<RetiredHeaps>; // oldest first
+uint64_t heaps_mirrored = 0;
 // Texture ids: index into a table (resource, format) that grows in pages; a destroyed texture's entry is cleared, never
 // reused. The sim makes about 1000 new ids a minute (Fenix A320): a fixed 65536 was full after an hour.
 constexpr uint32_t texture_id_page_size = 65536, texture_id_pages = 256, max_texture_ids = texture_id_page_size * texture_id_pages;
@@ -906,36 +914,95 @@ std::map<std::pair<ID3D12Resource*, DXGI_FORMAT>, uint32_t> texture_id_of;
 
 // The heap last found, per thread and per use: a copy reads one heap (a staging heap) and writes another (the
 // shader-visible one), so one cache for both would miss on nearly every copy and search twice.
-struct HeapCache { const HeapSnapshot* snapshot = nullptr; HeapRange heap; };
+struct HeapCache { uint64_t generation = 0; HeapRange heap; };
 thread_local HeapCache dest_heap_cache, source_heap_cache;
 // The mirror entry of the descriptor at `address` (span bytes from there must be in the same heap), or nullptr.
 std::atomic<uint32_t>* mirror_ids(uintptr_t address, size_t span, HeapCache& cache) {
-    const auto snapshot = heap_snapshot.load(std::memory_order_acquire);
-    if (!snapshot) return nullptr;
-    if (cache.snapshot != snapshot || address < cache.heap.start || address + span > cache.heap.end) {
-        const auto& heaps = snapshot->heaps;
+    const auto latest = heap_generation.load(std::memory_order_acquire);
+    if (!latest) return nullptr;
+    if (cache.generation != latest || address < cache.heap.start || address + span > cache.heap.end) {
+        const auto& heaps = heap_snapshot.load(std::memory_order_acquire)->heaps;
         auto it = std::upper_bound(heaps.begin(), heaps.end(), address, [](uintptr_t a, const HeapRange& h) { return a < h.start; });
         if (it == heaps.begin() || address + span > (--it)->end) return nullptr;
-        cache.snapshot = snapshot; cache.heap = *it; // heaps and snapshots are never freed, so this stays valid
+        cache.generation = latest; cache.heap = *it; // valid for this snapshot (see RetiredHeaps)
     }
     return cache.heap.ids + (address - cache.heap.start) / descriptor_size;
 }
-void register_heap(uintptr_t start, UINT count) {
-    if (!count || !descriptor_size) return;
+// Under heaps_mutex: the next snapshot. The heaps left out of it go with the one it replaces.
+void publish_heaps(std::unique_ptr<HeapSnapshot> next, const std::vector<const std::atomic<uint32_t>*>& left_out) {
+    ULONGLONG now = 0; // in 100 ns, without the time the PC sleeps
+    QueryUnbiasedInterruptTime(&now);
+    while (!retired_heaps.empty() && now - retired_heaps.front().time > 100000000) retired_heaps.pop_front();
+    auto& retired = retired_heaps.emplace_back(now, std::unique_ptr<const HeapSnapshot>(heap_snapshot.load()), std::vector<std::unique_ptr<MirrorHeap>>{});
+    for (const auto ids : left_out)
+        if (auto heap = heap_storage.extract(ids)) retired.heaps.push_back(std::move(heap.mapped()));
+    heap_snapshot.store(next.release(), std::memory_order_release);
+    heap_generation.fetch_add(1, std::memory_order_release);
+}
+// Returns the heap's mirror: what its destruction takes out again (see HeapNotifier).
+const std::atomic<uint32_t>* register_heap(uintptr_t start, UINT count) {
+    if (!count || !descriptor_size) return nullptr;
     auto heap = std::make_unique<MirrorHeap>();
     heap->start = start; heap->end = start + SIZE_T(count) * descriptor_size;
     heap->ids = std::make_unique<std::atomic<uint32_t>[]>(count); // value-initialised: all 0
+    const auto ids = heap->ids.get();
     std::lock_guard lock(heaps_mutex);
     auto snapshot = std::make_unique<HeapSnapshot>();
-    if (const auto current = heap_snapshot.load()) // a heap at the same addresses replaces released ones there
-        for (const auto& h : current->heaps) if (h.end <= heap->start || h.start >= heap->end) snapshot->heaps.push_back(h);
-    snapshot->heaps.push_back({heap->start, heap->end, heap->ids.get()});
-    std::sort(snapshot->heaps.begin(), snapshot->heaps.end(), [](const HeapRange& a, const HeapRange& b) { return a.start < b.start; });
-    heap_storage.push_back(std::move(heap));
-    heap_snapshot.store(snapshot.get(), std::memory_order_release);
-    snapshot_storage.push_back(std::move(snapshot));
-    const size_t heaps = heap_storage.size();
-    if ((heaps & (heaps - 1)) == 0) log("descriptor tracking: %llu heaps mirrored (latest %u descriptors)", uint64_t(heaps), count);
+    std::vector<const std::atomic<uint32_t>*> replaced;
+    if (const auto current = heap_snapshot.load()) { // a heap at the same addresses replaces released ones there
+        snapshot->heaps.reserve(current->heaps.size() + 1);
+        for (const auto& h : current->heaps)
+            if (h.end <= heap->start || h.start >= heap->end) snapshot->heaps.push_back(h); else replaced.push_back(h.ids);
+    }
+    const HeapRange range{heap->start, heap->end, ids};
+    snapshot->heaps.insert(std::upper_bound(snapshot->heaps.begin(), snapshot->heaps.end(), range.start,
+        [](uintptr_t a, const HeapRange& h) { return a < h.start; }), range);
+    heap_storage.emplace(ids, std::move(heap));
+    publish_heaps(std::move(snapshot), replaced);
+    ++heaps_mirrored;
+    if ((heaps_mirrored & (heaps_mirrored - 1)) == 0)
+        log("descriptor tracking: %llu heaps mirrored (latest %u descriptors, %llu in use)", heaps_mirrored, count, uint64_t(heap_storage.size()));
+    return ids;
+}
+// By its mirror, not its addresses: a new heap may be there already.
+void unregister_heap(const std::atomic<uint32_t>* ids) {
+    std::lock_guard lock(heaps_mutex);
+    if (!heap_storage.contains(ids)) return; // replaced by one at its addresses before
+    const auto current = heap_snapshot.load();
+    auto snapshot = std::make_unique<HeapSnapshot>();
+    snapshot->heaps.reserve(current->heaps.size());
+    for (const auto& h : current->heaps) if (h.ids != ids) snapshot->heaps.push_back(h);
+    publish_heaps(std::move(snapshot), {ids});
+}
+// Attached to a heap, released by the runtime when the heap is destroyed.
+GUID own_id(GUID id);
+struct __declspec(uuid("E1B7C5F4-6A0D-4B39-8F27-53D9A4C0E681")) HeapNotifier final : IUnknown {
+    const std::atomic<uint32_t>* ids;
+    bool attached = true;
+    std::atomic<ULONG> references{1};
+    explicit HeapNotifier(const std::atomic<uint32_t>* i) : ids(i) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        if (iid == __uuidof(IUnknown)) { *out = static_cast<IUnknown*>(this); AddRef(); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --references;
+        if (!left) {
+            if (attached) unregister_heap(ids);
+            delete this;
+        }
+        return left;
+    }
+};
+void track_heap(ID3D12DescriptorHeap* heap, UINT count) {
+    const auto ids = register_heap(heap->GetCPUDescriptorHandleForHeapStart().ptr, count);
+    if (!ids) return;
+    auto notifier = new HeapNotifier(ids);
+    if (FAILED(heap->SetPrivateDataInterface(own_id(__uuidof(HeapNotifier)), notifier))) notifier->attached = false; // stays mirrored
+    notifier->Release(); // the heap holds the only reference now
 }
 uint32_t texture_id(ID3D12Resource* resource, DXGI_FORMAT format) {
     std::lock_guard lock(texture_ids_mutex);
@@ -1030,7 +1097,7 @@ HRESULT STDMETHODCALLTYPE create_heap_hook(ID3D12Device* device, const D3D12_DES
     if (SUCCEEDED(hr) && !shutting_down.load(std::memory_order_relaxed) && heap && *heap && desc && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && device == main_device) {
         ComPtr<ID3D12DescriptorHeap> created;
         if (SUCCEEDED(static_cast<IUnknown*>(*heap)->QueryInterface(IID_PPV_ARGS(&created)))) {
-            if (track_descriptors.load(std::memory_order_relaxed)) register_heap(created->GetCPUDescriptorHandleForHeapStart().ptr, desc->NumDescriptors);
+            if (track_descriptors.load(std::memory_order_relaxed)) track_heap(created.Get(), desc->NumDescriptors);
             if (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) register_gpu_heap(created.Get(), desc->NumDescriptors);
         }
     }
@@ -1185,7 +1252,7 @@ int slot_of(ID3D12Resource* resource, DXGI_FORMAT format, uint64_t mesh = 0, boo
 // ---------------------------------------------------------------------------------------------------------------
 struct Map {
     UINT width = 0, height = 0, layers = 1; // one layer per view (VR: 2 eyes, or 4 views with foveated rendering)
-    ComPtr<ID3D12Resource> texture, tiles, residual, glass_history, glass_history_uv; // glass_history(_uv): per render pixel and view
+    ComPtr<ID3D12Resource> texture, tiles, residual, glass_spread, glass_history, glass_history_uv; // glass_history(_uv): per render pixel and view
     ComPtr<ID3D12Resource> painted_history; // per render pixel and view: where a painted readout's content last changed
     ComPtr<ID3D12DescriptorHeap> rtv;
     bool initialised = false;
@@ -1251,7 +1318,7 @@ struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
     std::mutex composite_mutex;
     bool composite_ready = false, composite_failed = false, accumulators_zeroed = false, output_readable = false;
     ComPtr<ID3D12RootSignature> root;
-    std::array<ComPtr<ID3D12PipelineState>, 7> passes; // zero, fit, solve, composite, clear, glass_filter, restore
+    std::array<ComPtr<ID3D12PipelineState>, 8> passes; // zero, fit, solve, composite, clear, glass_filter, restore, total
     ComPtr<ID3D12DescriptorHeap> heap, scratch;
     ComPtr<ID3D12Resource> sums, params, edge_bounds;
     ComPtr<ID3D12Resource> params_readback; // brightness match per screen, copied out now and then for the log
@@ -1333,6 +1400,9 @@ Map* map_for(DeviceState& device, UINT width, UINT height, UINT layers) {
     if (FAILED(device.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->tiles)))) return nullptr;
     desc.Width = width; desc.Height = height; desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; // per render pixel
     if (FAILED(device.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->residual)))) return nullptr;
+    desc.Format = DXGI_FORMAT_R32_UINT;
+    if (FAILED(device.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->glass_spread)))) return nullptr;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     desc.DepthOrArraySize = UINT16(layers);
     if (FAILED(device.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->glass_history)))) return nullptr;
     desc.Format = DXGI_FORMAT_R16G16_UNORM;
@@ -1576,9 +1646,12 @@ void root_signature_created(const void* blob, SIZE_T size, ID3D12RootSignature* 
 void texture_destroyed(ID3D12Resource* native) {
     { std::shared_lock lock(textures_mutex); if (!known_textures.contains(native)) return; }
     std::unique_lock lock(textures_mutex);
-    known_textures.erase(native);
+    const auto known = known_textures.find(native);
+    if (known == known_textures.end()) return;
+    for (const auto& s : known->second)
+        if (const auto found = signatures.find(s); found != signatures.end() && found->second.resource == native) signatures.erase(found);
+    known_textures.erase(known);
     { std::lock_guard view_lock(view_mips_mutex); view_mips.erase(native); }
-    std::erase_if(signatures, [&](const auto& p) { return p.second.resource == native; });
     if (track_descriptors.load(std::memory_order_relaxed)) forget_texture_ids(native);
     forget_painted_views(native);
     forget_painting_copy(native);
@@ -1625,7 +1698,11 @@ void view_created(ID3D12Resource* native, const D3D12_SHADER_RESOURCE_VIEW_DESC*
         Signature d{};
         if (read_bytes(reinterpret_cast<const void*>(handle.ptr), d.bytes.data(), descriptor_size)) {
             std::lock_guard lock(diag_mutex);
-            if (diag_views.size() >= 262144) diag_views.clear();
+            if (diag_views.size() >= 65536) { // emptied on a thread of its own: freeing this many here held up the sim's call
+                decltype(diag_views) full;
+                full.swap(diag_views);
+                std::thread([old = std::move(full)]() mutable { old.clear(); }).detach();
+            }
             diag_views[d] = {uint32_t(r.Width), r.Height, uint32_t(r.Format), uint32_t(r.Flags), r.DepthOrArraySize, uint16_t(r.SampleDesc.Count), r.MipLevels};
         }
     }
@@ -1675,14 +1752,16 @@ void view_created(ID3D12Resource* native, const D3D12_SHADER_RESOURCE_VIEW_DESC*
     bool first_view = false, recorded = false;
     {
         std::unique_lock lock(textures_mutex);
-        if (readable && signatures.size() < 16384) {
+        if (readable && (signatures.size() < 16384 || signatures.contains(s))) {
             signatures[s] = {native, format};
             recorded = true;
             static std::atomic<int> logged{0};
             if (logged++ < 40) log("texture_candidate resource=%p w=%llu h=%u mips=%u format=%u default_view=%d", native, r.Width, r.Height,
                 unsigned(r.MipLevels), unsigned(format), default_view);
         }
-        first_view = known_textures.insert(native).second;
+        const auto [known, first] = known_textures.try_emplace(native);
+        first_view = first;
+        if (recorded && std::find(known->second.begin(), known->second.end(), s) == known->second.end()) known->second.push_back(s);
     }
     if (first_view) notify_on_destroy(native);
     // A virtual painting (gauges have five mip levels), seen as a material sees it: all its mip levels. The sim also makes
@@ -1699,6 +1778,7 @@ struct ListEntry { std::atomic<ID3D12GraphicsCommandList*> list{nullptr}; std::a
 std::unique_ptr<ListEntry[]> list_table = std::make_unique<ListEntry[]>(list_table_size);
 std::mutex list_table_mutex;
 size_t list_table_count = 0;
+std::atomic<bool> list_table_full{false}; // then a list not in it takes no lock on each of its calls
 size_t list_slot(const void* list) { return size_t((uint64_t(reinterpret_cast<uintptr_t>(list)) >> 4) * 0x9E3779B97F4A7C15ull >> 48) & (list_table_size - 1); }
 ListState* find_list(ID3D12GraphicsCommandList* list) {
     for (size_t i = list_slot(list), n = 0; n < list_table_size; i = (i + 1) & (list_table_size - 1), ++n) {
@@ -1711,7 +1791,7 @@ ListState* find_list(ID3D12GraphicsCommandList* list) {
 ListState* add_list(ID3D12GraphicsCommandList* list) {
     std::lock_guard lock(list_table_mutex);
     if (auto state = find_list(list)) return state;
-    if (list_table_count >= list_table_size * 3 / 4) { LOG_ONCE("WARNING command list table full: lists created from now on are not followed"); return nullptr; }
+    if (list_table_count >= list_table_size * 3 / 4) { list_table_full.store(true, std::memory_order_relaxed); LOG_ONCE("WARNING command list table full: lists created from now on are not followed"); return nullptr; }
     auto state = new ListState;
     state->native = list;
     ComPtr<ID3D12Device> device;
@@ -1732,7 +1812,7 @@ ListState* list_entry(ID3D12GraphicsCommandList* list) {
     thread_local ListState* cached_state = nullptr;
     if (list != cached_list) {
         auto state = find_list(list);
-        if (!state) state = add_list(list);
+        if (!state && !list_table_full.load(std::memory_order_relaxed)) state = add_list(list);
         if (!state) return nullptr;
         cached_list = list; cached_state = state;
     }
@@ -2621,7 +2701,7 @@ bool create_composite(DeviceState& d) {
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 6, 5, 0, uav_base + 4}, // u4 is the root UAV (fit sums)
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, uav_base, 0, uav_base + 10}, // t34: the upscaler's depth input
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 11, 0, uav_base + 11}, // u11: screen capture (what the brightness match reads)
-        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 12, 0, uav_base + 12}}; // u12: where painted readouts' content last changed
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 12, 0, uav_base + 12}}; // u12: where painted readouts' content last changed, u13: the glass layer's spread
     D3D12_ROOT_PARAMETER params[3]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = {0, 0, 24};
@@ -2636,9 +2716,9 @@ bool create_composite(DeviceState& d) {
     ComPtr<ID3DBlob> blob, error;
     if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
         FAILED(d.native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&d.root)))) return false;
-    const std::array<std::pair<const unsigned char*, size_t>, 7> code{{
+    const std::array<std::pair<const unsigned char*, size_t>, 8> code{{
         {cs_zero, sizeof(cs_zero)}, {cs_fit, sizeof(cs_fit)}, {cs_solve, sizeof(cs_solve)}, {cs_composite, sizeof(cs_composite)}, {cs_clear, sizeof(cs_clear)},
-        {cs_glass_filter, sizeof(cs_glass_filter)}, {cs_restore, sizeof(cs_restore)}}};
+        {cs_glass_filter, sizeof(cs_glass_filter)}, {cs_restore, sizeof(cs_restore)}, {cs_total, sizeof(cs_total)}}};
     for (size_t i = 0; i < code.size(); ++i) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC p{d.root.Get(), {code[i].first, code[i].second}};
         if (FAILED(d.native->CreateComputePipelineState(&p, IID_PPV_ARGS(&d.passes[i])))) return false;
@@ -2646,7 +2726,7 @@ bool create_composite(DeviceState& d) {
     D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ring_size * descriptors_per_frame, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(d.native->CreateDescriptorHeap(&h, IID_PPV_ARGS(&d.heap)))) return false;
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, slot_count * 20 * 8, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64(sum_banks) * slot_count * 20 * 8, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     if (FAILED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&d.sums)))) return false;
     buffer.Width = slot_count * params_per_slot * 16;
@@ -2709,7 +2789,7 @@ void log_brightness(DeviceState& d) {
             const uint64_t size = slot_sizes[slot].load(); // not the texture's own: it may be being destroyed on another thread
             log("brightness slot=%u screen=%llux%u gain=%.3f,%.3f,%.3f offset=%.4f,%.4f,%.4f mean=%.4f,%.4f,%.4f quality=%.3f detail=%.3f samples=%.0f levels=%.4g,%.4g,%.4g%s", slot,
                 size >> 32, unsigned(size & 0xffffffff), a[0], a[1], a[2], b[0], b[1], b[2], q[0], q[1], q[2], q[3], a[12], b[3], a[16], a[17], a[18],
-                a[3] < 0 ? " skipped (screen doesn't match the sim's picture)" : q[3] <= 0.25f && (a[13] > 0 || a[14] > 0 || a[15] > 0) ? " held" : "");
+                a[3] < 0 ? " skipped (screen doesn't match the sim's picture)" : q[3] <= 0.25f && (a[13] > 0 || a[14] > 0 || a[15] > 0) ? " held" : q[3] <= 0.2f && (a[13] < 0 || a[14] < 0 || a[15] < 0) ? " held (by its detail)" : "");
         }
     }
     const D3D12_RANGE none{0, 0};
@@ -3494,6 +3574,8 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     d.native->CreateUnorderedAccessView(map->glass_history_uv.Get(), nullptr, &glass_view, at(uav_base + 9));
     glass_view.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
     d.native->CreateUnorderedAccessView(map->painted_history.Get(), nullptr, &glass_view, at(uav_base + 12));
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    d.native->CreateUnorderedAccessView(map->glass_spread.Get(), nullptr, &uav, at(uav_base + 13));
     // The upscaler's depth input for the occlusion check (a null view when the check is off or the input unusable: not at
     // render size, multisampled, or a depth direction the display shader doesn't tell). In VR the sim calls the upscaler
     // once per eye with that eye's depth, which matches the map layer of this call: in one of the two calls both eyes'
@@ -3599,6 +3681,9 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     if (!repeat) {
         native->SetPipelineState(d.passes[1].Get());
         native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        uav_barrier(native);
+        native->SetPipelineState(d.passes[7].Get()); // the fit's sums added up
+        native->Dispatch(slot_count * 20 / 64, 1, 1);
         uav_barrier(native);
         native->SetPipelineState(d.passes[2].Get());
         native->Dispatch(1, 1, 1);
@@ -4496,7 +4581,7 @@ void periodic_checks(uint64_t now) {
     // A second copy of the standalone (under another of its names) stays off by itself (start), and so does the standalone
     // next to the add-on (check_duplicate); say so once. Only in the standalone's own log before, which nobody sent.
     static bool other_copy_logged = false;
-    if (!other_copy_logged) {
+    if (!other_copy_logged && now - init_tick < 60000) { // both load with the sim
         HMODULE self = nullptr, modules[1024];
         DWORD bytes = 0;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&periodic_checks), &self);
