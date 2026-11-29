@@ -22,7 +22,7 @@ cbuffer Constants : register(b0)
                              // bit 3: smooth lines, bit 4: dark screen fix, bit 5: UV seam fix, bit 6: temporal anti-aliasing,
                              // bit 7: soft-edged line smoothing, bit 8: stable screen edges, bit 9: full-size sampling,
                              // bit 14: occlusion check (depth input bound), bit 15: reversed depth (closer = larger),
-                             // bit 16: screen capture (fit_input written)
+                             // bit 16: screen capture (fit_input written), bit 23: painted_history is there
     float line_width;        // smooth lines: footprint scale, percent / 50 (1 = DLSS-like, the 50 % maximum)
     uint layer;              // map layer of this upscaler call (VR: one layer per view, in call order)
     float glass_strength;    // share of the glass layer (dirt, glare, reflections, shadows) kept, 0..1 (Advanced setting)
@@ -553,6 +553,7 @@ float painted_value(uint slot, float2 uv, float2 gx, float2 gy)
 void update_painted_history(uint2 p, uint3 h)
 {
     if (flags & (1u << 22)) return; // a repeated upscaler call for the same frame (frame generation): aged already
+    if (!(flags & (1u << 23))) return; // no painted readout yet: the history isn't there
     const uint own = uint(residual[p].w + 0.5) & 63;
     if (own == 0 || !((painted_slots >> (own - 1)) & 1)) { painted_history[h] = 0; return; }
     const uint slot = own - 1;
@@ -1538,19 +1539,24 @@ void composite(uint3 id : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void clear(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID)
 {
-    uint index = id.y * map_size.x + id.x, cells = bounds_cells * bounds_cells;
-    if (id.x < map_size.x && index < slot_count * cells)
-    {
-        bool reset = bounds_reset & (1u << (index / cells));
-        uint next = bounds_half(diag_index + 1);
-        // The next call starts a new turn: empty that half. A slot that took another texture: empty both.
-        if (reset || next != bounds_half(diag_index)) edge_bounds.Store4(next * bounds_bytes + index * 16, uint4(0xffffffff, 0xffffffff, 0, 0));
-        if (reset) edge_bounds.Store4((1 - next) * bounds_bytes + index * 16, uint4(0xffffffff, 0xffffffff, 0, 0));
-    }
     if (all(id.xy < map_size) && all(group.xy < (map_size + 7) / 8) && tiles[group.xy]) map_rw[uint3(id.xy, layer)] = 0;
-    if (all(id.xy == 0)) { edge_bounds.Store(diag_base + ((diag_index + 1) & 63) * 4, 0); edge_bounds.Store(occluded_base + ((diag_index + 1) & 63) * 4, 0); }
+}
+
+// After the last pass that reads them: the learnt edges' next turn, and the next call's brightness references and counters.
+// One group for those, all groups when edges are to be forgotten (see `bounds` in the C++; in the clear pass, where this
+// was, it took twice the clearing's own time).
+[numthreads(64, 1, 1)]
+void bounds(uint3 id : SV_DispatchThreadID)
+{
+    const uint index = id.x, cells = bounds_cells * bounds_cells;
+    const bool reset = bounds_reset & (1u << (index / cells));
+    const uint next = bounds_half(diag_index + 1);
+    // The next call starts a new turn: empty that half. A slot that took another texture: empty both.
+    if (reset || next != bounds_half(diag_index)) edge_bounds.Store4(next * bounds_bytes + index * 16, uint4(0xffffffff, 0xffffffff, 0, 0));
+    if (reset) edge_bounds.Store4((1 - next) * bounds_bytes + index * 16, uint4(0xffffffff, 0xffffffff, 0, 0));
+    if (id.x == 0) { edge_bounds.Store(diag_base + ((diag_index + 1) & 63) * 4, 0); edge_bounds.Store(occluded_base + ((diag_index + 1) & 63) * 4, 0); }
     // Brightness references: the brightest mesh of this frame becomes the next frame's (kept if the slot wasn't seen).
-    if (id.y == 0 && id.x < slot_count)
+    if (id.x < slot_count)
     {
         uint brightest = edge_bounds.Load(brightness_next + id.x * 4);
         if (brightest) edge_bounds.Store(brightness_base + id.x * 4, brightest);

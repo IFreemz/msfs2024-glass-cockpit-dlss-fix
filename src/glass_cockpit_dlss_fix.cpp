@@ -709,7 +709,17 @@ template <class T> bool hook(void* target, void* detour, T& original) {
 // render-target textures (verified identical after CopyDescriptors on NVIDIA, see tests/descriptor_bytes_check.cpp).
 // Up to 64 bytes: 32 on NVIDIA and AMD, 64 on Intel's newer GPUs (Arc 140T). The rest stays zero.
 struct Signature { std::array<uint8_t, 64> bytes{}; bool operator==(const Signature&) const = default; };
-struct SignatureHash { size_t operator()(const Signature& s) const { return std::hash<std::string_view>{}({reinterpret_cast<const char*>(s.bytes.data()), s.bytes.size()}); } };
+struct SignatureHash { // by eights: the standard library's takes a byte at a time
+    size_t operator()(const Signature& s) const {
+        uint64_t h = 0x9E3779B97F4A7C15ull, word;
+        for (size_t i = 0; i < s.bytes.size(); i += sizeof(word)) {
+            std::memcpy(&word, s.bytes.data() + i, sizeof(word));
+            h = (h ^ word) * 0xFF51AFD7ED558CCDull;
+            h ^= h >> 32;
+        }
+        return size_t(h);
+    }
+};
 struct Texture { ID3D12Resource* resource = nullptr; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
 std::shared_mutex textures_mutex;
 std::unordered_map<Signature, Texture, SignatureHash> signatures;
@@ -1318,7 +1328,7 @@ struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
     std::mutex composite_mutex;
     bool composite_ready = false, composite_failed = false, accumulators_zeroed = false, output_readable = false;
     ComPtr<ID3D12RootSignature> root;
-    std::array<ComPtr<ID3D12PipelineState>, 8> passes; // zero, fit, solve, composite, clear, glass_filter, restore, total
+    std::array<ComPtr<ID3D12PipelineState>, 9> passes; // zero, fit, solve, composite, clear, glass_filter, restore, total, bounds
     ComPtr<ID3D12DescriptorHeap> heap, scratch;
     ComPtr<ID3D12Resource> sums, params, edge_bounds;
     ComPtr<ID3D12Resource> params_readback; // brightness match per screen, copied out now and then for the log
@@ -1407,8 +1417,6 @@ Map* map_for(DeviceState& device, UINT width, UINT height, UINT layers) {
     if (FAILED(device.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->glass_history)))) return nullptr;
     desc.Format = DXGI_FORMAT_R16G16_UNORM;
     if (FAILED(device.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->glass_history_uv)))) return nullptr;
-    desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
-    if (FAILED(device.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->painted_history)))) return nullptr;
     D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     if (FAILED(device.native->CreateDescriptorHeap(&h, IID_PPV_ARGS(&map->rtv)))) return nullptr;
     D3D12_RENDER_TARGET_VIEW_DESC rtv{glass::map_format, D3D12_RTV_DIMENSION_TEXTURE2DARRAY};
@@ -2716,9 +2724,9 @@ bool create_composite(DeviceState& d) {
     ComPtr<ID3DBlob> blob, error;
     if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
         FAILED(d.native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&d.root)))) return false;
-    const std::array<std::pair<const unsigned char*, size_t>, 8> code{{
+    const std::array<std::pair<const unsigned char*, size_t>, 9> code{{
         {cs_zero, sizeof(cs_zero)}, {cs_fit, sizeof(cs_fit)}, {cs_solve, sizeof(cs_solve)}, {cs_composite, sizeof(cs_composite)}, {cs_clear, sizeof(cs_clear)},
-        {cs_glass_filter, sizeof(cs_glass_filter)}, {cs_restore, sizeof(cs_restore)}, {cs_total, sizeof(cs_total)}}};
+        {cs_glass_filter, sizeof(cs_glass_filter)}, {cs_restore, sizeof(cs_restore)}, {cs_total, sizeof(cs_total)}, {cs_bounds, sizeof(cs_bounds)}}};
     for (size_t i = 0; i < code.size(); ++i) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC p{d.root.Get(), {code[i].first, code[i].second}};
         if (FAILED(d.native->CreateComputePipelineState(&p, IID_PPV_ARGS(&d.passes[i])))) return false;
@@ -3573,6 +3581,14 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     glass_view.Format = DXGI_FORMAT_R16G16_UNORM;
     d.native->CreateUnorderedAccessView(map->glass_history_uv.Get(), nullptr, &glass_view, at(uav_base + 9));
     glass_view.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+    if (painted_slots && !map->painted_history) { // made with the first painted readout, 8 bytes per render pixel: most aircraft have none
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, render_w, render_h, UINT16(map->layers), 1, DXGI_FORMAT_R16G16B16A16_UNORM, {1, 0},
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        if (FAILED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&map->painted_history))))
+            map->painted_history = nullptr;
+        log("painted screens: history %ux%u x%u: %s", render_w, render_h, map->layers, map->painted_history ? "made" : "FAILED");
+    }
     d.native->CreateUnorderedAccessView(map->painted_history.Get(), nullptr, &glass_view, at(uav_base + 12));
     uav.Format = DXGI_FORMAT_R32_UINT;
     d.native->CreateUnorderedAccessView(map->glass_spread.Get(), nullptr, &uav, at(uav_base + 13));
@@ -3600,7 +3616,7 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     struct { UINT map_w, map_h, out_w, out_h; float scale_x, scale_y, jitter_x, jitter_y, smoothing; UINT flags; float line_width; UINT layer; float glass; float edge_fade, edge_stretch, detail_clamp, angle_soften;
         UINT history_info, frame_index, bounds_reset, diag_index; float edge_trim; UINT inverted_slots, painted_slots; } constants{
         render_w, render_h, out_w, out_h, float(render_w) / out_w, float(render_h) / out_h,
-        jitter_positive ? jitter_x : -jitter_x, jitter_positive ? jitter_y : -jitter_y, 0.25f, (tint ? 2u : 0u) | (output_readable ? 4u : 0u) | (smoothing_percent > 0 ? 8u : 0u) | (dark_screen_fix ? 16u : 0u) | (seam_fix ? 32u : 0u) | (temporal ? 64u : 0u) | (soft_smoothing ? 128u : 0u) | (stable_edges ? 256u : 0u) | (mip0_only ? 512u : 0u) | (calm_glass ? 4096u : 0u) | (depth ? 16384u : 0u) | (direction == 1 ? 32768u : 0u) | debug_flags.load(),
+        jitter_positive ? jitter_x : -jitter_x, jitter_positive ? jitter_y : -jitter_y, 0.25f, (tint ? 2u : 0u) | (output_readable ? 4u : 0u) | (smoothing_percent > 0 ? 8u : 0u) | (dark_screen_fix ? 16u : 0u) | (seam_fix ? 32u : 0u) | (temporal ? 64u : 0u) | (soft_smoothing ? 128u : 0u) | (stable_edges ? 256u : 0u) | (mip0_only ? 512u : 0u) | (calm_glass ? 4096u : 0u) | (depth ? 16384u : 0u) | (direction == 1 ? 32768u : 0u) | (map->painted_history ? 1u << 23 : 0u) | debug_flags.load(),
         smoothing_percent / 50.0f, layer, glass_percent / 100.0f, edge_fade_percent / 100.0f,
         edge_stretch_percent / 100.0f, detail_clamp_percent / 100.0f,
         angle_soften_percent / 100.0f, history_info, frame_index, repeat ? 0u : bounds_reset.exchange(0), d.diag_index, edge_trim_percent / 100.0f, inverted_slots, painted_slots};
@@ -3746,6 +3762,11 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         uav_barrier(native);
         native->SetPipelineState(d.passes[4].Get());
         native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        // Learnt edges to forget (see bounds_half in overlay.hlsl: a turn every 128 calls, or a slot's new texture): all of them
+        // looked at, else the one group with the brightness references.
+        const bool forget = constants.bounds_reset || (((constants.diag_index + 1) ^ constants.diag_index) & 128);
+        native->SetPipelineState(d.passes[8].Get());
+        native->Dispatch(forget ? slot_count * bounds_cells * bounds_cells / 64 : 1, 1, 1);
         transition(native, map->texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, map_resting);
     }
     uav_barrier(native);
