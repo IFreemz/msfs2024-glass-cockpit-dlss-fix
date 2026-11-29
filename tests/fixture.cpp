@@ -257,13 +257,14 @@ int main(int argc, char** argv) {
         const auto here = std::filesystem::path(argv[0]).parent_path();
         require(LoadLibraryW((here / L"_nvngx.dll").c_str()) != nullptr, "fake _nvngx.dll missing");
         bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, churn = false, zoom_out = false, sizes = false, performance = false, late = false, optiscaler_fsr = false,
-            ngx_proxy = false, extra_pass = false, motion = false, fg_repeat = false, painted = false, depthless = false, rov = false, gauge_source = false, alpha_only = false, recreate = false, strong_sun = false, mild_sun = false, amber = false, gated = false, occluder_test = false;
+            ngx_proxy = false, extra_pass = false, motion = false, fg_repeat = false, fg_calls = false, fg_unknown = false, painted = false, depthless = false, rov = false, gauge_source = false, alpha_only = false, recreate = false, strong_sun = false, mild_sun = false, amber = false, gated = false, occluder_test = false;
         for (int i = 1; i < argc; ++i) {
             fsr |= !std::strcmp(argv[i], "--fsr"); vr |= !std::strcmp(argv[i], "--vr"); screen_t0 |= !std::strcmp(argv[i], "--screen-t0");
             reload |= !std::strcmp(argv[i], "--reload"); warp |= !std::strcmp(argv[i], "--warp"); track |= !std::strcmp(argv[i], "--track"); hotpatch |= !std::strcmp(argv[i], "--hotpatch"); bench |= !std::strcmp(argv[i], "--bench");
             nested |= !std::strcmp(argv[i], "--nested"); churn |= !std::strcmp(argv[i], "--churn"); zoom_out |= !std::strcmp(argv[i], "--zoom-out"); sizes |= !std::strcmp(argv[i], "--sizes"); performance |= !std::strcmp(argv[i], "--performance"); late |= !std::strcmp(argv[i], "--late");
             extra_pass |= !std::strcmp(argv[i], "--extra-pass");
             fg_repeat |= !std::strcmp(argv[i], "--fg-repeat");
+            fg_calls |= !std::strcmp(argv[i], "--fg-calls"); fg_unknown |= !std::strcmp(argv[i], "--fg-unknown");
             optiscaler_fsr |= !std::strcmp(argv[i], "--optiscaler-fsr");
             ngx_proxy |= !std::strcmp(argv[i], "--ngx-proxy");
             motion |= !std::strcmp(argv[i], "--motion");
@@ -1665,6 +1666,52 @@ int main(int argc, char** argv) {
         }
         const auto hold_passes = reinterpret_cast<void (*)(int)>(GetProcAddress(addon, "GlassFixHoldPasses"));
         require(hold_passes != nullptr, "exports missing");
+        // --fg-calls: DLSS Frame Generation as Streamline runs it: two calls per frame (3x) with the upscaler's parameter object
+        // as it is left, another handle and a command list of their own, when the frame is shown (in every third frame again with
+        // the next one's screens already recorded). The fix must leave the output alone there (it holds the upscaler's picture again), and draw
+        // every frame as without them. Handles made before the fix could see it: --fg-unknown. From "flipped" on the upscaler has
+        // Frame Generation's old handle (made anew at the same address).
+        const auto create_feature = reinterpret_cast<NgxCreate>(GetProcAddress(GetModuleHandleW(L"_nvngx.dll"), "NVSDK_NGX_D3D12_CreateFeature"));
+        require(create_feature != nullptr, "fake _nvngx.dll has no CreateFeature");
+        require(!fg_calls || (!vr && !fsr && !painted && !ngx_proxy && !fg_repeat), "--fg-calls is flat DLSS on the display shader");
+        static char unknown_handle_memory[3];
+        const auto unknown_handle = [](int i) { return reinterpret_cast<NVSDK_NGX_Handle*>(&unknown_handle_memory[i]); };
+        NVSDK_NGX_Handle *upscaler_handle = nullptr, *generation_handle = nullptr;
+        ComPtr<ID3D12CommandAllocator> fg_allocator; ComPtr<ID3D12GraphicsCommandList> fg_list;
+        uint64_t fg_made = 0, fg_drawn = 0;
+        if (fg_calls) {
+            if (fg_unknown) { upscaler_handle = unknown_handle(0); generation_handle = unknown_handle(1); }
+            else {
+                require(create_feature(list.Get(), NVSDK_NGX_Feature_SuperSampling, &ngx, &upscaler_handle) == NVSDK_NGX_Result_Success, "CreateFeature failed");
+                require(create_feature(list.Get(), NVSDK_NGX_Feature_FrameGeneration, &ngx, &generation_handle) == NVSDK_NGX_Result_Success, "CreateFeature failed");
+            }
+            check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&fg_allocator)));
+            check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, fg_allocator.Get(), nullptr, IID_PPV_ARGS(&fg_list)));
+        }
+        auto fg_rb = readback(device.Get(), output.Get());
+        const auto generate_frames = [&] {
+            transition(fg_list.Get(), output.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_TEXTURE_COPY_LOCATION to{output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, from{prefill_upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            from.PlacedFootprint = out_rb.footprint;
+            fg_list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            transition(fg_list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            for (int k = 0; k < 2; ++k) require(evaluate(fg_list.Get(), generation_handle, &ngx, nullptr) == NVSDK_NGX_Result_Success, "evaluate (frame generation) failed");
+            transition(fg_list.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy(fg_list.Get(), output.Get(), fg_rb);
+            transition(fg_list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            check(fg_list->Close()); ID3D12CommandList* lists[]{fg_list.Get()}; queue->ExecuteCommandLists(1, lists);
+            check(queue->Signal(fence.Get(), ++fence_value));
+            const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            check(fence->SetEventOnCompletion(fence_value, e)); require(WaitForSingleObject(e, 10000) == WAIT_OBJECT_0, "GPU timeout"); CloseHandle(e);
+            check(fg_allocator->Reset()); check(fg_list->Reset(fg_allocator.Get(), nullptr));
+            void* mapped = nullptr; check(fg_rb.buffer->Map(0, nullptr, &mapped));
+            uint64_t drawn = 0;
+            for (UINT y = 0; y < output_h; ++y)
+                for (UINT x = 0; x < output_w; ++x)
+                    drawn += *reinterpret_cast<const uint32_t*>(static_cast<uint8_t*>(mapped) + fg_rb.footprint.Offset + size_t(y) * fg_rb.footprint.Footprint.RowPitch + x * 4) != prefill[size_t(y) * output_w + x];
+            fg_rb.buffer->Unmap(0, nullptr);
+            fg_made += 2; fg_drawn += drawn > 0;
+        };
         // --sizes: the render size changes 16 times, 700 presents apart (DLSS modes tried one after another): first eight sizes
         // whose screens get their upscaler call, then eight whose call never comes (the size changed in between, or no
         // upscaler ran). The fix must have room for each, and for the first size again in the frames after.
@@ -1705,6 +1752,7 @@ int main(int argc, char** argv) {
         };
         for (const auto& f : frames) {
             if (sizes && !std::strcmp(f.name, "static_b")) change_sizes();
+            if (fg_calls && &f != &frames[0]) generate_frames(); // the frame before is shown, the next one not begun
             if (late) hold_passes(&f < &frames[2]);
             set_jitter(f.jitter_positive);
             if (!std::strcmp(f.name, "warmup2")) Sleep(1500); // let the background PSO compile finish
@@ -1757,6 +1805,17 @@ int main(int argc, char** argv) {
                     list->ClearRenderTargetView(vr ? rtv(3 + eye) : rtv(0), occluder_colour, 1, &occluders[eye]);
                 }
             if (gauge_source) paint(false); // and empties it again before the upscaler runs
+            if (fg_calls && &f != &frames[0]) {
+                if ((&f - &frames[0]) % 3 == 2) generate_frames(); // again, with the next one's screens recorded already
+                if (!std::strcmp(f.name, "flipped")) {
+                    upscaler_handle = generation_handle; generation_handle = nullptr;
+                    if (fg_unknown) generation_handle = unknown_handle(2);
+                    else {
+                        require(create_feature(list.Get(), NVSDK_NGX_Feature_SuperSampling, &ngx, &upscaler_handle) == NVSDK_NGX_Result_Success, "CreateFeature failed");
+                        require(create_feature(list.Get(), NVSDK_NGX_Feature_FrameGeneration, &ngx, &generation_handle) == NVSDK_NGX_Result_Success, "CreateFeature failed");
+                    }
+                }
+            }
             transition(list.Get(), scene.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, vr ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (occluder_test) {
                 // The upscaler's depth input (see --occluder). VR: the first call (the second eye's: the calls go out of layer
@@ -1826,7 +1885,7 @@ int main(int argc, char** argv) {
                     Params extra = ngx; extra.output = extra_output.Get();
                     require(evaluate(list.Get(), nullptr, &extra, nullptr) == NVSDK_NGX_Result_Success, "evaluate (extra pass) failed");
                 }
-                require(evaluate(list.Get(), nullptr, &ngx, nullptr) == NVSDK_NGX_Result_Success, "evaluate failed");
+                require(evaluate(list.Get(), upscaler_handle, &ngx, nullptr) == NVSDK_NGX_Result_Success, "evaluate failed");
                 // --fg-repeat: like the sim with DLSS Frame Generation, two more upscaler runs for the same frame into the
                 // same output, each replacing the picture (the fix must end up on the last one).
                 for (int again = 0; fg_repeat && again < 2; ++again) {
@@ -1965,6 +2024,20 @@ int main(int argc, char** argv) {
         if (hotpatch) {
             std::printf("redirected DLSS: the other mod's handler ran %u times\n", mfg_handler_calls);
             all_passed = all_passed && mfg_handler_calls > 0;
+        }
+        if (fg_calls) {
+            int told = 0, kept = 0, upscales = 0;
+            for (const auto& name : {std::string("glass-cockpit-dlss-fix.log"), "glass-cockpit-dlss-fix-" + std::to_string(GetCurrentProcessId()) + ".log"}) {
+                std::ifstream log(here / name);
+                for (std::string l; std::getline(log, l);) {
+                    told += l.find(fg_unknown ? "Frame Generation calls told from the upscaler's by their parameters" : "Frame Generation calls told from the upscaler's by what their handle was created as") != std::string::npos;
+                    kept += l.find("repeated calls: the output after the fix kept for them") != std::string::npos;
+                    upscales += l.find("repeated DLSS call for the same frame") != std::string::npos;
+                }
+            }
+            std::printf("frame generation: %llu calls, the fix drew on %llu pairs of them, recognised %d, output copies kept %d, taken for repeats %d\n",
+                fg_made, fg_drawn, told, kept, upscales);
+            all_passed = all_passed && !fg_drawn && told >= 1 && !kept && !upscales; // both copies say so when both are installed
         }
         if (sizes) { // the log's lines: every size got its map (the first one twice, before and after), none was refused
             int created = 0, retired = 0, waiting = 0, refused = 0;

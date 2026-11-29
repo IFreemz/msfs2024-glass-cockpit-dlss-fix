@@ -123,6 +123,11 @@ try {
     # DLSS Frame Generation: the sim runs the upscaler three times per frame into the same output; the fix must be on the last.
     & .\FlightSimulator2024.exe --fg-repeat
     if ($LASTEXITCODE) { throw "Offline frame generation repeat test failed ($LASTEXITCODE)" }
+    # DLSS Frame Generation's own calls, as Streamline makes them: the upscaler's parameters, another handle and command list.
+    & .\FlightSimulator2024.exe --fg-calls
+    if ($LASTEXITCODE) { throw "Offline frame generation calls test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --fg-calls --fg-unknown
+    if ($LASTEXITCODE) { throw "Offline frame generation calls (handles not known) test failed ($LASTEXITCODE)" }
     & .\FlightSimulator2024.exe --fsr --vr --nested
     if ($LASTEXITCODE) { throw "Offline nested upscaler VR test failed ($LASTEXITCODE)" }
     # The screen capture tool writes its pictures (and what the brightness match read); the capture folders it makes are removed.

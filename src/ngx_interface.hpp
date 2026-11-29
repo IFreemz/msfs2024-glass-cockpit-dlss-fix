@@ -4,7 +4,7 @@
 #include <d3d12.h>
 
 struct ID3D11Resource;
-struct NVSDK_NGX_Handle;
+struct NVSDK_NGX_Handle; // opaque: only its address is used
 
 enum NVSDK_NGX_Result : int { NVSDK_NGX_Result_Success = 0x1, NVSDK_NGX_Result_FAIL_InvalidParameter = int(0xBAD00005) };
 
@@ -30,6 +30,9 @@ struct NVSDK_NGX_Parameter {
 
 using PFN_NVSDK_NGX_ProgressCallback = void (*)(float progress, bool& cancel);
 using PFN_NVSDK_NGX_ProgressCallback_C = void (*)(float progress, bool* cancel);
+// The features told apart here (the others are only numbers).
+constexpr int NVSDK_NGX_Feature_SuperSampling = 1, NVSDK_NGX_Feature_FrameGeneration = 11, NVSDK_NGX_Feature_RayReconstruction = 13;
+using NgxCreate = NVSDK_NGX_Result (*)(ID3D12GraphicsCommandList*, int feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
 using NgxEvaluate = NVSDK_NGX_Result (*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
 using NgxEvaluateC = NVSDK_NGX_Result (*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback_C);
 

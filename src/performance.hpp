@@ -12,7 +12,7 @@ struct Host {
     bool (*overlay)() = nullptr;           // the fix is on
     void (*set_overlay)(bool on) = nullptr; // for the performance test: not saved to the settings
     bool (*adapter)(_LUID& luid) = nullptr; // the sim's GPU; false: not known
-    double (*gpu_ms)() = nullptr;          // the fix's GPU time per frame when last measured; negative: not known
+    double (*gpu_ms)() = nullptr;          // the fix's GPU time per upscaler call when last measured; negative: not known
     std::string (*sizes)() = nullptr;      // how large the fix's own tables are (the health line)
     void (*tick)() = nullptr;              // the fix's own small background work, a few times a second
 };
@@ -21,6 +21,8 @@ void start(const Host& host);
 // Every call of the sim's upscaler (also while the fix is off): the real frames are told from frame generation's repeated
 // calls by the camera jitter.
 void upscaler_call(float jitter_x, float jitter_y, unsigned output_w, unsigned output_h) noexcept;
+// Every call of DLSS Frame Generation (one per generated frame).
+void frame_generation_call() noexcept;
 
 // The performance test: the fix on and off in turn, each measured, the numbers in the log. The fix is left as it was.
 void request_test();
