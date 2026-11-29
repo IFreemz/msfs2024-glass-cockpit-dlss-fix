@@ -13,6 +13,14 @@ extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result FakeEvalu
     ++calls;
     return NVSDK_NGX_Result_Success;
 }
+// A new handle (or, for a test of a handle's memory used again, the one passed in).
+extern "C" __declspec(noinline) NVSDK_NGX_Result FakeCreateFeature(ID3D12GraphicsCommandList*, int feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle** handle) {
+    static char handles[16];
+    static unsigned made = 0;
+    if (feature <= 0 || made >= 16) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    if (!*handle) *handle = reinterpret_cast<NVSDK_NGX_Handle*>(&handles[made++]); // opaque: nothing may read it
+    return NVSDK_NGX_Result_Success;
+}
 extern "C" NVSDK_NGX_Result FakeEvaluate(
     ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback progress) {
     return FakeEvaluateBody(list, handle, parameters, progress);

@@ -44,7 +44,7 @@ void say(const char* format, ...) {
 // The real frames, at their first upscaler call: when each came, the last `kept` of them.
 constexpr size_t kept = 4096;
 std::array<std::atomic<int64_t>, kept> frame_times{};
-std::atomic<uint64_t> frame_count{0}, call_count{0}, last_jitter{~0ull}, main_area{0}, main_area_seen{0};
+std::atomic<uint64_t> frame_count{0}, call_count{0}, generation_count{0}, last_jitter{~0ull}, main_area{0}, main_area_seen{0};
 std::atomic<uint32_t> upscaler_thread{0};
 
 int64_t clock_now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
@@ -122,7 +122,7 @@ uint64_t private_mb() {
 // What a measurement starts from.
 struct Start {
     int64_t at = 0;
-    uint64_t frames = 0, calls = 0, process = 0, window = 0, upscaler = 0;
+    uint64_t frames = 0, calls = 0, generated = 0, process = 0, window = 0, upscaler = 0;
     DWORD window_thread = 0, upscaler_thread = 0;
     bool overlay = false;
     std::vector<std::pair<DWORD, uint64_t>> threads; // the performance test only
@@ -130,7 +130,7 @@ struct Start {
 struct Result {
     bool overlay = false;
     double seconds = 0, fps = 0, average = 0, median = 0, p95 = 0, worst = 0; // the frames, in ms
-    double calls = 0, window = 0, upscaler = 0, process = 0; // upscaler calls, and CPU ms of threads and process, per real frame
+    double calls = 0, generated = 0, window = 0, upscaler = 0, process = 0; // upscaler calls, and CPU ms of threads and process, per real frame
     uint64_t frames = 0;
     std::string busiest;
 };
@@ -144,14 +144,14 @@ Start begin(bool every_thread) {
     s.process = process_cpu();
     s.window = thread_cpu(s.window_thread);
     s.upscaler = thread_cpu(s.upscaler_thread);
-    s.calls = call_count.load(); s.frames = frame_count.load();
+    s.calls = call_count.load(); s.generated = generation_count.load(); s.frames = frame_count.load();
     s.at = clock_now();
     return s;
 }
 Result finish(const Start& s) {
     Result r;
     const int64_t at = clock_now();
-    const uint64_t frames = frame_count.load(), calls = call_count.load();
+    const uint64_t frames = frame_count.load(), calls = call_count.load(), generated = generation_count.load();
     const uint64_t window = thread_cpu(s.window_thread), upscaler = thread_cpu(s.upscaler_thread), process = process_cpu();
     std::vector<std::pair<DWORD, uint64_t>> threads;
     if (!s.threads.empty()) threads = all_threads();
@@ -162,6 +162,7 @@ Result finish(const Start& s) {
     const double n = double(r.frames), per_frame = 1.0 / 10000 / n; // 100 ns -> ms per frame
     r.fps = n / r.seconds;
     r.calls = double(calls - s.calls) / n;
+    r.generated = double(generated - s.generated) / n;
     r.window = window > s.window ? double(window - s.window) * per_frame : 0;
     r.upscaler = upscaler > s.upscaler ? double(upscaler - s.upscaler) * per_frame : 0;
     r.process = process > s.process ? double(process - s.process) * per_frame : 0;
@@ -192,9 +193,9 @@ Result finish(const Start& s) {
 }
 std::string line(const Result& r) {
     const auto [used, budget] = video_memory();
-    char text[512];
-    snprintf(text, sizeof(text), "fps=%.1f (%llu real frames in %.1f s) frame_ms avg=%.2f median=%.2f p95=%.2f max=%.1f upscaler_calls_per_frame=%.2f cpu_ms_per_frame window_thread=%.2f upscaler_thread=%.2f process=%.1f vram_mb=%llu/%llu private_mb=%llu",
-        r.fps, r.frames, r.seconds, r.average, r.median, r.p95, r.worst, r.calls, r.window, r.upscaler, r.process, used, budget, private_mb());
+    char text[640];
+    snprintf(text, sizeof(text), "fps=%.1f (%llu real frames in %.1f s) frame_ms avg=%.2f median=%.2f p95=%.2f max=%.1f upscaler_calls_per_frame=%.2f frame_generation_calls_per_frame=%.2f cpu_ms_per_frame window_thread=%.2f upscaler_thread=%.2f process=%.1f vram_mb=%llu/%llu private_mb=%llu",
+        r.fps, r.frames, r.seconds, r.average, r.median, r.p95, r.worst, r.calls, r.generated, r.window, r.upscaler, r.process, used, budget, private_mb());
     return text;
 }
 
@@ -226,7 +227,7 @@ void run_test() {
         const Start start = begin(true);
         if (!hold(on, measure)) { stopped = "the fix was switched on or off meanwhile"; switched = true; break; }
         const Result r = finish(start);
-        const double gpu_now = on ? host.gpu_ms() : -1;
+        const double gpu_call = on ? host.gpu_ms() : -1, gpu_now = gpu_call < 0 ? -1 : gpu_call * r.calls; // per real frame, as the frame times
         host.log("performance test %d/%d fix=%s %s fix_gpu_ms_per_frame=%.3f busiest threads: %s", phase + 1, test_phases, on ? "on" : "off", line(r).c_str(), gpu_now, r.busiest.c_str());
         if (r.frames < 10) { stopped = "the sim drew almost no frames (paused, or in the menus?)"; break; }
         frame_ms[on].push_back(r.median); window_ms[on].push_back(r.window); process_ms[on].push_back(r.process);
@@ -242,7 +243,7 @@ void run_test() {
     const auto mean = [](const std::vector<double>& v) { double s = 0; for (const double x : v) s += x / double(v.size()); return s; };
     const auto spread = [](const std::vector<double>& v) { return *std::max_element(v.begin(), v.end()) - *std::min_element(v.begin(), v.end()); };
     const double on = mean(frame_ms[1]), off = mean(frame_ms[0]), noise = std::max(spread(frame_ms[1]), spread(frame_ms[0]));
-    host.log("performance test result: frame time with the fix %.2f ms, without %.2f ms: %+.2f ms (%+.1f %%); runs of the same kind differ by up to %.2f ms%s. CPU per frame: window thread %+.2f ms, whole sim %+.2f ms. The fix's own GPU passes: %.3f ms. (A frame rate limit or vsync hides any difference.)",
+    host.log("performance test result: frame time with the fix %.2f ms, without %.2f ms: %+.2f ms (%+.1f %%); runs of the same kind differ by up to %.2f ms%s. CPU per frame: window thread %+.2f ms, whole sim %+.2f ms. The fix's own GPU passes: %.3f ms per real frame. (A frame rate limit or vsync hides any difference.)",
         on, off, on - off, off > 0 ? (on - off) * 100 / off : 0, noise, std::fabs(on - off) <= noise ? ", so this difference is within the noise" : "",
         mean(window_ms[1]) - mean(window_ms[0]), mean(process_ms[1]) - mean(process_ms[0]), gpu);
     say("Performance test done: fix on %.2f ms, off %.2f ms per frame (the same again differs by up to %.2f ms). Details are in the log.", on, off, noise);
@@ -299,6 +300,7 @@ void glass::perf::upscaler_call(float jitter_x, float jitter_y, unsigned output_
     frame_times[frame_count.load(std::memory_order_relaxed) % kept].store(clock_now(), std::memory_order_relaxed);
     frame_count.fetch_add(1, std::memory_order_release);
 }
+void glass::perf::frame_generation_call() noexcept { generation_count.fetch_add(1, std::memory_order_relaxed); }
 void glass::perf::request_test() {
     if (!started.load()) { say("The performance test needs a flight: the sim's upscaler (DLSS or FSR) hasn't run yet."); return; }
     if (test_running.exchange(true)) return;

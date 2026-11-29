@@ -315,13 +315,14 @@ constexpr UINT max_timed_calls = 256;
 // Timestamps of each call: at its start, and after each of these parts.
 constexpr const char* timed_parts[]{"fit", "match", "glass", "composite", "clear"};
 constexpr UINT timed_part_count = UINT(std::size(timed_parts)), timed_stamps = 8; // per call in the query heap
-std::atomic<double> last_gpu_ms{-1}; // the fix's GPU time per frame, when last measured
+std::atomic<double> last_gpu_ms{-1}; // the fix's GPU time per upscaler call, when last measured
 
 struct Stats {
     std::atomic<uint64_t> repeated_calls{0}; // upscaler calls repeated for a frame already fixed (frame generation)
     std::atomic<uint64_t> replays{0}, variant_pending{0}, unknown_texture{0}, unsupported_draw{0},
         composites{0}, composite_skipped{0}, evaluations{0}, fsr_dispatches{0}, display_draws{0}, display_pipelines{0},
-        dlss_upscales{0}, // evaluations that upscale (have a render size); the others are DLSS Frame Generation
+        dlss_upscales{0}, // evaluations that upscale
+        frame_generation{0}, // evaluations that are DLSS Frame Generation
         painted_pipelines{0}, painted_draws{0}, painted_replays{0}, painted_skipped{0};
 } stats;
 
@@ -835,6 +836,7 @@ std::array<std::atomic<uint64_t>, slot_count> slot_last_used{};
 std::array<std::atomic<uint64_t>, slot_count> slot_meshes{};
 std::array<std::atomic<bool>, slot_count> slot_matched{}; // from the last readback of the brightness match
 std::atomic<uint64_t> present_count{0};
+std::atomic<uint64_t> vr_recorded_present{0}; // when a VR screen was last recorded (present count + 1; 0: never)
 std::mutex slots_mutex;
 
 // Painted screens: the views of virtual paintings (screen texture candidates with a full mip chain), read without a lock
@@ -2179,6 +2181,7 @@ bool draw_map(ListState& state, const glass::Draw& draw, DisplayPipeline* pipeli
     transition(native, map->texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, map_resting);
     map->views = map->layers;
     map->recorded_present = present_count.load(std::memory_order_relaxed);
+    if (layers > 1) vr_recorded_present = present_count.load(std::memory_order_relaxed) + 1;
     if (stats.replays++ == 0) log("milestone first cockpit screen recorded (render target %ux%u)", UINT(desc.Width), desc.Height);
     if (layers > 1) LOG_ONCE("milestone first VR cockpit screen recorded (render target %ux%u, %u views)", UINT(desc.Width), desc.Height, layers);
     return true;
@@ -3107,8 +3110,79 @@ void upscaler_seen(ID3D12Resource* output, float jitter_x, float jitter_y) {
     glass::perf::upscaler_call(jitter_x, jitter_y, unsigned(o.Width), o.Height);
 }
 
-void composite_dlss(ID3D12GraphicsCommandList* supplied, const NVSDK_NGX_Parameter* params) noexcept try {
+// DLSS Frame Generation's calls. The sim runs DLSS through NVIDIA's Streamline, which hands one parameter object to all its
+// features (sl.common: evaluateNGXFeature always passes ngxContext.params), so a Frame Generation call still carries the
+// upscaler's colour, output, render size and jitter. It isn't another upscaler run: it comes once per generated frame, on
+// Streamline's own command list, when the sim shows the frame, and the upscaler's output was used long before. From
+// 0.9.0-test15 on the fix took it for one and did its work there as well: GPU time where the frames are waited for, never
+// seen, and a view of the next frame's screens used up when those were recorded already.
+// Which feature a handle of the driver's is: from the call that created it; where that wasn't seen, see below.
+std::mutex& ngx_features_mutex = *new std::mutex;
+auto& ngx_features = *new std::unordered_map<const NVSDK_NGX_Handle*, int>; // a new feature at the same address replaces the old one
+void ngx_feature_created(const NVSDK_NGX_Handle* handle, int feature) noexcept try {
+    std::lock_guard lock(ngx_features_mutex);
+    if (ngx_features.size() >= 256) ngx_features.clear(); // never: a sim makes a handful
+    ngx_features[handle] = feature;
+    static int logged = 0;
+    if (logged++ < 24) log("ngx feature created: %d%s handle=%p", feature, feature == NVSDK_NGX_Feature_SuperSampling ? " (DLSS Super Resolution)"
+        : feature == NVSDK_NGX_Feature_FrameGeneration ? " (DLSS Frame Generation)" : "", handle);
+} catch (...) {}
+int ngx_feature(const NVSDK_NGX_Handle* handle) noexcept { // 0: not known
+    if (!handle) return 0;
+    std::lock_guard lock(ngx_features_mutex);
+    const auto it = ngx_features.find(handle);
+    return it != ngx_features.end() ? it->second : 0;
+}
+// A handle whose creation wasn't seen (another mod answers DLSS, or the driver's entry couldn't be hooked): the upscaler's own
+// parameters again, from another handle and on another command list, is Frame Generation. Not in VR (no Frame Generation
+// there, and each eye has an upscaler of its own). Also called for the known ones: the upscaler's calls are what it compares with.
+struct UpscaleKey {
+    const void *colour = nullptr, *output = nullptr;
+    float jitter_x = 0, jitter_y = 0;
+    unsigned render_w = 0, render_h = 0;
+    std::array<unsigned, 4> base{};
+    bool operator==(const UpscaleKey&) const = default;
+};
+bool frame_generation_by_parameters(const void* list, const NVSDK_NGX_Handle* handle, int feature, const UpscaleKey& key) {
+    if (!handle) return false;
+    if (const auto vr = vr_recorded_present.load(std::memory_order_relaxed); vr && present_count.load(std::memory_order_relaxed) + 1 - vr <= 600) return false;
+    struct Known { const NVSDK_NGX_Handle* handle; std::array<const void*, 4> lists; size_t next_list; int odd; };
+    static std::mutex mutex;
+    static std::array<Known, 4> known{};
+    static size_t next = 0;
+    static const NVSDK_NGX_Handle* upscaler = nullptr;
+    static const void* upscaler_list = nullptr;
+    static UpscaleKey last;
+    std::lock_guard lock(mutex);
+    const bool upscales = feature == NVSDK_NGX_Feature_SuperSampling || feature == NVSDK_NGX_Feature_RayReconstruction;
+    auto it = std::find_if(known.begin(), known.end(), [&](const Known& k) { return k.handle == handle; });
+    if (!upscales && upscaler && handle != upscaler && list != upscaler_list && key == last) {
+        if (it == known.end()) { it = known.begin() + next++ % known.size(); *it = {handle, {}, 0, 0}; }
+        it->odd = 0;
+        if (std::find(it->lists.begin(), it->lists.end(), list) == it->lists.end()) it->lists[it->next_list++ % it->lists.size()] = list;
+        return true;
+    }
+    if (it != known.end()) {
+        // Other parameters under Frame Generation's handle: caught while the next frame's were being set on another thread (on a
+        // command list it had before), or the handle is another feature's by now.
+        if (!upscales && std::find(it->lists.begin(), it->lists.end(), list) != it->lists.end() && ++it->odd < 4) return true;
+        *it = {};
+    }
+    upscaler = handle; upscaler_list = list; last = key;
+    return false;
+}
+void frame_generation_seen(ID3D12GraphicsCommandList* list, bool created) {
+    ++stats.frame_generation;
+    glass::perf::frame_generation_call();
+    if (created) LOG_ONCE("note DLSS Frame Generation calls told from the upscaler's by what their handle was created as, and left alone (command list type %d)", int(list->GetType()));
+    else LOG_ONCE("note DLSS Frame Generation calls told from the upscaler's by their parameters, and left alone (command list type %d)", int(list->GetType()));
+}
+
+// feature: what the handle was created as (0: not known).
+void composite_dlss(ID3D12GraphicsCommandList* supplied, const NVSDK_NGX_Handle* handle, int feature, const NVSDK_NGX_Parameter* params) noexcept try {
     if (!supplied || !params) return;
+    // First: its parameters are left over from the upscaler, whose textures may be gone by now.
+    if (feature == NVSDK_NGX_Feature_FrameGeneration) { frame_generation_seen(supplied, true); return; }
     const bool on = enabled.load(std::memory_order_relaxed);
     unsigned render_w = 0, render_h = 0, base[6]{};
     float jitter_x = 0, jitter_y = 0;
@@ -3124,6 +3198,10 @@ void composite_dlss(ID3D12GraphicsCommandList* supplied, const NVSDK_NGX_Paramet
     params->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &jitter_x);
     params->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &jitter_y);
     auto colour = ngx_resource(*params, NVSDK_NGX_Parameter_Color), output = ngx_resource(*params, NVSDK_NGX_Parameter_Output);
+    if (frame_generation_by_parameters(supplied, handle, feature, {colour, output, jitter_x, jitter_y, render_w, render_h, {base[0], base[1], base[2], base[3]}})) {
+        frame_generation_seen(supplied, false); return;
+    }
+    ++stats.dlss_upscales;
     upscaler_seen(output, jitter_x, jitter_y);
     if (!on) return;
     {
@@ -4110,12 +4188,8 @@ EvaluateC original_evaluate_c = nullptr;
 // call with DLSS): only the outermost call, the one the sim made, draws the fix, once, on its final output. The inner
 // call would take a view meant for the outer one (VR: screens of the other eye drawn all over the picture).
 thread_local int upscaler_depth = 0;
-// DLSS Super Resolution calls carry a render size; DLSS Frame Generation calls (same evaluate function) don't.
-void count_evaluation(const NVSDK_NGX_Parameter* params) {
-    ++stats.evaluations;
-    unsigned width = 0;
-    if (params && params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width) == NVSDK_NGX_Result_Success) ++stats.dlss_upscales;
-}
+// All calls, the upscaler's and Frame Generation's (composite_dlss tells them apart).
+void count_evaluation() { ++stats.evaluations; }
 bool nested_upscaler() {
     if (upscaler_depth == 0) return false;
     LOG_ONCE("note an upscaler ran inside another one (e.g. OptiScaler answering the sim's FSR with DLSS): the fix is drawn once, after the outer one");
@@ -4125,8 +4199,8 @@ template <class F, class C> NVSDK_NGX_Result evaluate_body(F original, ID3D12Gra
     ++upscaler_depth;
     const auto result = original(list, handle, params, callback);
     --upscaler_depth;
-    if (!upscaler_depth) count_evaluation(params);
-    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, params); }
+    if (!upscaler_depth) count_evaluation();
+    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, handle, ngx_feature(handle), params); }
     else LOG_ONCE("note DLSS evaluate returned 0x%x (not success)", unsigned(result));
     return result;
 }
@@ -4139,12 +4213,18 @@ NVSDK_NGX_Result evaluate_again_hook(ID3D12GraphicsCommandList* list, const NVSD
 NVSDK_NGX_Result evaluate_c_again_hook(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback_C callback) {
     return evaluate_body(original_evaluate_c_again, list, handle, params, callback);
 }
+NgxCreate original_create_feature = nullptr;
+NVSDK_NGX_Result create_feature_hook(ID3D12GraphicsCommandList* list, int feature, NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** handle) {
+    const auto result = original_create_feature(list, feature, params, handle);
+    if (result == NVSDK_NGX_Result_Success && handle && *handle) ngx_feature_created(*handle, feature);
+    return result;
+}
 NVSDK_NGX_Result evaluate_hook(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback) {
     ++upscaler_depth;
     const auto result = original_evaluate(list, handle, params, callback);
     --upscaler_depth;
-    if (!upscaler_depth) count_evaluation(params);
-    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, params); }
+    if (!upscaler_depth) count_evaluation();
+    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, handle, ngx_feature(handle), params); }
     else LOG_ONCE("note DLSS evaluate returned 0x%x (not success)", unsigned(result));
     return result;
 }
@@ -4152,8 +4232,8 @@ NVSDK_NGX_Result evaluate_c_hook(ID3D12GraphicsCommandList* list, const NVSDK_NG
     ++upscaler_depth;
     const auto result = original_evaluate_c(list, handle, params, callback);
     --upscaler_depth;
-    if (!upscaler_depth) count_evaluation(params);
-    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, params); }
+    if (!upscaler_depth) count_evaluation();
+    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, handle, ngx_feature(handle), params); }
     else LOG_ONCE("note DLSS evaluate returned 0x%x (not success)", unsigned(result));
     return result;
 }
@@ -4339,6 +4419,8 @@ void install_ngx() {
     const MH_STATUS status_a = evaluate ? last_hook_status : MH_ERROR_FUNCTION_NOT_FOUND;
     const bool b = evaluate_c && hook_ngx(reinterpret_cast<void*>(evaluate_c), reinterpret_cast<void*>(&evaluate_c_hook), original_evaluate_c, "evaluate_c", ngx_watch[1]);
     const MH_STATUS status_b = evaluate_c ? last_hook_status : MH_ERROR_FUNCTION_NOT_FOUND;
+    auto create_feature = GetProcAddress(module, "NVSDK_NGX_D3D12_CreateFeature"); // what each handle is (see ngx_features)
+    const bool created = create_feature && hook(reinterpret_cast<void*>(create_feature), reinterpret_cast<void*>(&create_feature_hook), original_create_feature);
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(module, path, MAX_PATH);
     if (!a && !b) {
@@ -4348,7 +4430,7 @@ void install_ngx() {
         ngx_hook_failed = true;
     }
     ngx_hooked = true;
-    log("milestone DLSS runtime found: _nvngx.dll %s path=%ls hooks evaluate=%d evaluate_c=%d", file_version(path).c_str(), path, a, b);
+    log("milestone DLSS runtime found: _nvngx.dll %s path=%ls hooks evaluate=%d evaluate_c=%d create=%d", file_version(path).c_str(), path, a, b, created);
     if (!a && !b) log("ERROR could not hook DLSS evaluate - the fix cannot run with DLSS. Another mod that hooks DLSS (e.g. a DLSS 5 add-on) may be blocking it: try without it, and send the log");
 }
 
@@ -4379,8 +4461,8 @@ template <int I> NVSDK_NGX_Result proxy_evaluate_hook(ID3D12GraphicsCommandList*
     ++upscaler_depth;
     const auto result = original_proxy_evaluate[I](list, handle, params, callback);
     --upscaler_depth;
-    if (!upscaler_depth) count_evaluation(params);
-    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, params); }
+    if (!upscaler_depth) count_evaluation();
+    if (result == NVSDK_NGX_Result_Success) { if (!nested_upscaler()) composite_dlss(list, handle, 0 /* its handles are its own */, params); }
     else LOG_ONCE("note DLSS evaluate (another mod's) returned 0x%x (not success)", unsigned(result));
     return result;
 }
@@ -4581,7 +4663,7 @@ void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
                         kind_count[1] ? kind_sum[1] / kind_count[1] : 0.0, kind_count[1]);
                 else if (valid) snprintf(gpu, sizeof(gpu), "gpu_ms_per_frame=%.3f (per upscaler call avg=%.3f max=%.3f, %u calls)", sum / double(frames), sum / valid, worst, valid);
                 else snprintf(gpu, sizeof(gpu), "gpu=no finished samples (%u calls)", calls);
-                if (valid) last_gpu_ms = sum / double(frames);
+                if (valid) last_gpu_ms = sum / double(valid);
                 for (UINT part = 0; part < timed_part_count && kind_count[0]; ++part)
                     snprintf(gpu + strlen(gpu), sizeof(gpu) - strlen(gpu), "%s%s=%.3f%s", part ? " " : " parts[", timed_parts[part], part_sum[part] / kind_count[0],
                         part + 1 == timed_part_count ? "]" : "");
@@ -4951,8 +5033,8 @@ void periodic_checks(uint64_t now) {
         stats.unsupported_draw.load(), uint64_t(enabled.load())};
     if (current != last) {
         last = current;
-        log("stats overlay=%d jitter_positive=%d dlss_calls=%llu dlss_upscales=%llu fsr_calls=%llu screen_draws=%llu recorded=%llu overlay_frames=%llu skipped=%llu shader_pending=%llu unknown_texture=%llu unsupported=%llu painted=%llu/%llu/%llu",
-            enabled.load(), jitter_positive.load(), stats.evaluations.load(), stats.dlss_upscales.load(), stats.fsr_dispatches.load(), stats.display_draws.load(), stats.replays.load(), stats.composites.load(),
+        log("stats overlay=%d jitter_positive=%d dlss_calls=%llu dlss_upscales=%llu frame_generation=%llu fsr_calls=%llu screen_draws=%llu recorded=%llu overlay_frames=%llu skipped=%llu shader_pending=%llu unknown_texture=%llu unsupported=%llu painted=%llu/%llu/%llu",
+            enabled.load(), jitter_positive.load(), stats.evaluations.load(), stats.dlss_upscales.load(), stats.frame_generation.load(), stats.fsr_dispatches.load(), stats.display_draws.load(), stats.replays.load(), stats.composites.load(),
             stats.composite_skipped.load(), stats.variant_pending.load(), stats.unknown_texture.load(), stats.unsupported_draw.load(),
             stats.painted_draws.load(), stats.painted_replays.load(), stats.painted_skipped.load()); // painted screens: found / mapped / left alone
     }

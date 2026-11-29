@@ -81,6 +81,9 @@ $cases = @(
     @{ Args = @('--extra-pass'); Name = 'Offline extra DLSS pass test' }
     # DLSS Frame Generation: the sim runs the upscaler three times per frame into the same output; the fix must be on the last.
     @{ Args = @('--fg-repeat'); Name = 'Offline frame generation repeat test' }
+    # DLSS Frame Generation's own calls, as Streamline makes them: the upscaler's parameters, another handle and command list.
+    @{ Args = @('--fg-calls'); Name = 'Offline frame generation calls test' }
+    @{ Args = @('--fg-calls', '--fg-unknown'); Name = 'Offline frame generation calls (handles not known) test' }
     # OptiScaler answers the sim's FSR with DLSS inside the FSR dispatch: the fix must be drawn once per view.
     @{ Args = @('--fsr', '--vr', '--nested'); Name = 'Offline nested upscaler VR test' }
     # The screen capture tool writes its pictures (and what the brightness match read); the capture folders it makes are
