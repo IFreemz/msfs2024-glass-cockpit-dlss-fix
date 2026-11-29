@@ -201,6 +201,11 @@ void draw(reshade::api::effect_runtime* runtime) {
     if (ImGui::Button("Screen probe")) glass::request_screen_probe();
     ImGui::SetItemTooltip("For screens that are never fixed: look at them, press this, and keep looking for about 10 seconds.\n"
         "Writes a short diagnostic to the log. Lowers the frame rate while it runs.");
+    ImGui::SameLine();
+    if (ImGui::Button("Performance test")) glass::request_performance_test();
+    ImGui::SetItemTooltip("Switches the fix on and off in turn for about 100 seconds and measures the sim's frame times with and without it.\n"
+        "Look at the screens, keep the view still, don't pause. The numbers are in the log. A frame rate limit or vsync hides any difference.");
+    if (!s.performance.empty()) ImGui::TextColored(grey, "%s", s.performance.c_str());
     {
         // The middle of the view, for aiming the pixel probe.
         const ImVec2 size = ImGui::GetIO().DisplaySize, c{size.x * 0.5f, size.y * 0.5f};

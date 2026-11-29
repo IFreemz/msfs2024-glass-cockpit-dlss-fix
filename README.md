@@ -300,6 +300,7 @@ the settings in [Before you report a problem: what to try](#before-you-report-a-
 |---|---|
 | The fix doesn't work at all, the tab shows a problem, a screen is never fixed, a crash or freeze | **Both logs**: `glass-cockpit-dlss-fix.log` and `glass-cockpit-dlss-fix.old.log` (button **Open log folder**). For screens that are never fixed, press **Screen probe** (under Advanced) while looking at them first |
 | Something you can see on fixed screens: wrong or changing colours, flicker, lines, jagged or blurry edges, trails | A **capture**: with the problem visible, press **Capture screens** (or **Ctrl+Shift+F8**), keep the screens in view for a few seconds, then attach the `glass-capture-....zip` from the log folder. It already contains both logs |
+| Lower frame rate, stutter, more load on the main thread with the fix | Look at the screens, keep the view still, press **Performance test** (under Bug reports) and wait about 100 seconds: it switches the fix on and off in turn and measures the frame times. Then **both logs**. Switch off V-Sync and frame rate limits for it, or they hide any difference |
 
 Always mention the aircraft, your DLSS/FSR mode, Frame Generation on/off and other mods (OptiScaler, RenoDX, MFG
 unlocks, OptiShade...).
@@ -336,6 +337,10 @@ problems in plain words, e.g. no upscaler selected, or a sim update that changed
 | Picture freezes or turns black with Frame Generation on (fine when alt-tabbed) | Update to 0.8.1 or newer (0.8.0 only) |
 | Sim freezes when a Fenix aircraft loads, with RenoDX's DLSS add-on installed | Remove `renodx-dlss.addon64`; see [Other mods](#other-mods) |
 | Tab says "Only DLSS Frame Generation is running" | Frame Generation is on but Anti-Aliasing isn't DLSS or FSR (e.g. TAA). Set Anti-Aliasing to DLSS (any mode, DLAA too) or FSR; Frame Generation can stay on |
+| Lower FPS than with 0.8.3, most with Frame Generation or zoomed in on a screen | Update to 1.1.1 or newer (1.0.0 to 1.1.0 did too much GPU work, and all of it again for every generated frame) |
+| A short freeze the moment the first cockpit screen appears | Update to 1.1.1 or newer |
+| AMD and Intel GPUs: the frame rate falls slowly over a long flight, or is CPU-limited with the fix | Update to 1.1.1 or newer (following the screens took older versions more and more time and memory there) |
+| Intel Arc: nothing is fixed, the log says `device_ignored ... descriptor_size=64` | Update to 1.1.1 or newer, and please say if it works there |
 | Some screens of an aircraft stay normal | Look at those screens in the cockpit, press **Screen probe** under Advanced (writes a short diagnostic to the log), then send both logs and the aircraft name |
 | Screen lines look jagged / too soft | Adjust Line smoothing |
 | Dashed light line along the edge of a screen's picture (e.g. FSS E-Jets) | Update to 0.8.3 or newer and keep **UV seam fix** ticked under Troubleshooting → Experimental fixes. If a line remains, try **Detail clamp** (can add some flicker on DLSS Balanced/Performance) |
@@ -372,7 +377,9 @@ upscales them one by one; the add-on records each view separately and learns fro
 which view.
 
 It works at any resolution and in any quality mode, and costs one extra draw per screen plus a few small GPU passes:
-no measurable FPS difference with the fix on or off in testing.
+about 0.3 ms of GPU time per frame on an RTX 4090 (1440p to 4K, offline test), about 0.8 ms zoomed in on a large
+display, and once per real frame with Frame Generation. To measure it on your PC, use the **Performance test** (under
+Bug reports).
 
 ## Known limitations
 

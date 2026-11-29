@@ -29,6 +29,25 @@ try {
     # A mostly black screen with thin text behind strong glare, large in the view and then small (Fenix A320 upper ECAM).
     & .\FlightSimulator2024.exe --zoom-out
     if ($LASTEXITCODE) { throw "Offline zoomed out test failed ($LASTEXITCODE)" }
+    # The passes without 64-bit integers and double precision (GPUs that don't have them, or whose driver refuses them).
+    & .\FlightSimulator2024.exe --plain
+    if ($LASTEXITCODE) { throw "Offline plain passes test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --fsr --plain
+    if ($LASTEXITCODE) { throw "Offline FSR plain passes test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --vr --plain
+    if ($LASTEXITCODE) { throw "Offline VR plain passes test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --zoom-out --plain
+    if ($LASTEXITCODE) { throw "Offline zoomed out plain passes test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --painted --plain
+    if ($LASTEXITCODE) { throw "Offline painted screen plain passes test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --painted --rov --source --alpha --amber --mild-sun --plain
+    if ($LASTEXITCODE) { throw "Offline amber painted decal in mild sun plain passes test failed ($LASTEXITCODE)" }
+    # The passes still compiling when the first screens are drawn (they compile in the background).
+    & .\FlightSimulator2024.exe --late
+    if ($LASTEXITCODE) { throw "Offline late passes test failed ($LASTEXITCODE)" }
+    # The performance test (its thread, its numbers, the fix as it was afterwards).
+    & .\FlightSimulator2024.exe --performance
+    if ($LASTEXITCODE) { throw "Offline performance test failed ($LASTEXITCODE)" }
     # A long session: heaps and screen textures made and destroyed by the thousand while other threads copy descriptors.
     & .\FlightSimulator2024.exe --churn
     if ($LASTEXITCODE) { throw "Offline long session test failed ($LASTEXITCODE)" }

@@ -63,11 +63,17 @@ try {
         if ($LASTEXITCODE) { throw "Compute pass $pass failed" }
         $headers += "cs_$pass.h"
     }
+    # The passes with 64-bit integers or double precision, for GPUs without them (COMPAT in overlay.hlsl).
+    foreach ($pass in 'fit', 'solve', 'total') {
+        & $dxc -T cs_6_6 -HV 2021 -D COMPAT=1 -E $pass -WX -O3 -Fh "cs_$($pass)_plain.h" -Vn "cs_$($pass)_plain" (Join-Path $root 'src\overlay.hlsl')
+        if ($LASTEXITCODE) { throw "Compute pass $pass (plain) failed" }
+        $headers += "cs_$($pass)_plain.h"
+    }
     Set-Content -LiteralPath 'overlay_shaders.h' -Value (@('#pragma once') + ($headers | ForEach-Object { "#include `"$_`"" }))
     # Version resource: ReShade's add-on list shows its name, author and version.
     & $rc /nologo /I (Join-Path $root 'src') /I (Join-Path $sdk.FullName 'um') /I (Join-Path $sdk.FullName 'shared') /fo version.res (Join-Path $root 'src\version.rc')
     if ($LASTEXITCODE) { throw 'Version resource failed' }
-    & $compiler /nologo /std:c++20 /EHsc /W4 /WX /MD /O2 /permissive- /LD /I $build /I $reshadeInclude /I $imgui /I (Join-Path $minhook 'include') (Join-Path $root 'src\glass_cockpit_dlss_fix.cpp') (Join-Path $root 'src\status_panel.cpp') (Join-Path $root 'src\vtable_slots.cpp') buffer.obj hook.obj trampoline.obj hde64.obj version.res /link d3d12.lib dxgi.lib version.lib user32.lib shell32.lib ole32.lib windowscodecs.lib /OUT:glass-cockpit-dlss-fix.addon64
+    & $compiler /nologo /std:c++20 /EHsc /W4 /WX /MD /O2 /permissive- /LD /I $build /I $reshadeInclude /I $imgui /I (Join-Path $minhook 'include') (Join-Path $root 'src\glass_cockpit_dlss_fix.cpp') (Join-Path $root 'src\performance.cpp') (Join-Path $root 'src\status_panel.cpp') (Join-Path $root 'src\vtable_slots.cpp') buffer.obj hook.obj trampoline.obj hde64.obj version.res /link d3d12.lib dxgi.lib version.lib advapi32.lib user32.lib shell32.lib ole32.lib windowscodecs.lib /OUT:glass-cockpit-dlss-fix.addon64
     if ($LASTEXITCODE) { throw 'Add-on compilation failed' }
 
     if ($Test) {

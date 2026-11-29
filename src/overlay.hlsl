@@ -99,6 +99,89 @@ static const uint brightness_dimmest = brightness_base + 384; // 1 / the dimmest
 static const uint occluded_base = brightness_base + 512;
 static const float brightness_floor = 1.0 / 1048576; // below: a mesh drawn black
 
+#if COMPAT
+// GPUs without 64-bit integers or double precision in shaders: the sums are kept as two 32-bit halves and read as pairs of
+// floats (about 48 bits), as the spread of a screen's brightness is the small difference of two large sums. `precise`: the
+// terms below are rounding errors on purpose.
+#define real float
+struct pair { float h, l; };
+pair pair_made(float h, float l) { pair r; r.h = h; r.l = l; return r; }
+pair pair_quick(float a, float b) { precise float s = a + b; precise float e = b - (s - a); return pair_made(s, e); }
+pair pair_sum(float a, float b)
+{
+    precise float s = a + b;
+    precise float t = s - a;
+    precise float e = (a - (s - t)) + (b - t);
+    return pair_made(s, e);
+}
+pair pair_product(float a, float b)
+{
+    precise float p = a * b;
+    precise float ta = 4097 * a, tb = 4097 * b;
+    precise float ah = ta - (ta - a), bh = tb - (tb - b);
+    precise float al = a - ah, bl = b - bh;
+    precise float e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    return pair_made(p, e);
+}
+pair pair_added(pair a, pair b)
+{
+    pair s = pair_sum(a.h, b.h), t = pair_sum(a.l, b.l);
+    precise float c = s.l + t.h;
+    pair v = pair_quick(s.h, c);
+    precise float w = t.l + v.l;
+    return pair_quick(v.h, w);
+}
+pair pair_less(pair a, pair b) { return pair_added(a, pair_made(-b.h, -b.l)); }
+pair pair_times(pair a, pair b)
+{
+    pair p = pair_product(a.h, b.h);
+    precise float e = p.l + (a.h * b.l + a.l * b.h);
+    return pair_quick(p.h, e);
+}
+pair pair_divided(pair a, pair b)
+{
+    precise float q1 = a.h / b.h;
+    pair r = pair_less(a, pair_times(b, pair_made(q1, 0)));
+    precise float q2 = r.h / b.h;
+    r = pair_less(r, pair_times(b, pair_made(q2, 0)));
+    precise float q3 = r.h / b.h;
+    return pair_added(pair_quick(q1, q2), pair_made(q3, 0));
+}
+pair pair_scaled(pair a, float power_of_two) { return pair_made(a.h * power_of_two, a.l * power_of_two); }
+float pair_value(pair a) { return a.h + a.l; }
+// A 64-bit sum (low half, high half) in units of fixed_scale.
+pair pair_of(uint2 raw)
+{
+    float low = float(raw.x & 0xffffff), middle = float((raw.x >> 24) | ((raw.y & 0xffff) << 8)), high = float(raw.y >> 16);
+    pair r = pair_added(pair_sum(high * 16777216.0, middle), pair_made(low * (1.0 / 16777216.0), 0));
+    return r;
+}
+// sum_ab / n - (sum_a / n) * (sum_b / n)
+float pair_centred(pair ab, pair a, pair b, pair n)
+{
+    return pair_value(pair_less(pair_divided(ab, n), pair_times(pair_divided(a, n), pair_divided(b, n))));
+}
+// A non-negative whole number added to a 64-bit sum: the low halves, then the carry with the high halves.
+void add_to_sum(uint address, float value)
+{
+    uint high = uint(value * (1.0 / 4294967296.0)), low = uint(value - float(high) * 4294967296.0), before, unused;
+    sums.InterlockedAdd(address, low, before);
+    if (before + low < before) ++high;
+    if (high) sums.InterlockedAdd(address + 4, high, unused);
+}
+void add_count(uint address, uint count)
+{
+    uint before, unused;
+    sums.InterlockedAdd(address, count, before);
+    if (before + count < before) sums.InterlockedAdd(address + 4, 1, unused);
+}
+uint2 sum_added(uint2 a, uint2 b) { uint low = a.x + b.x; return uint2(low, a.y + b.y + (low < a.x ? 1 : 0)); }
+#else
+#define real double
+void add_to_sum(uint address, float value) { sums.InterlockedAdd64(address, uint64_t(value)); }
+void add_count(uint address, uint count) { sums.InterlockedAdd64(address, uint64_t(count)); }
+#endif
+
 float map_level(float4 m) { return exp2((m.w - round(m.w)) * 64); }
 
 float brightness_ratio(float4 m, uint slot)
@@ -211,7 +294,7 @@ uint map_slot(float4 m)
 [numthreads(64, 1, 1)]
 void zero(uint3 id : SV_DispatchThreadID)
 {
-    for (uint i = id.x; i < sum_banks * slot_count * terms; i += 64) sums.Store<uint64_t>(i * 8, 0);
+    for (uint i = id.x; i < sum_banks * slot_count * terms; i += 64) sums.Store2(i * 8, 0);
     for (uint j = id.x; j < slot_count * params_per_slot; j += 64) params[j] = 0;
     for (uint c = id.x; c < 2 * slot_count * bounds_cells * bounds_cells; c += 64) edge_bounds.Store4(c * 16, uint4(0xffffffff, 0xffffffff, 0, 0));
 }
@@ -240,11 +323,11 @@ void accumulate(uint slot, uint2 group, float3 x, float3 y, float3 detail)
     float3 sd = WaveActiveSum(float3(detail.x, detail.y, max(detail.z, 0))), sd_negative = WaveActiveSum(max(-detail.z, 0));
     if (WaveIsFirstLane())
     {
-        sums.InterlockedAdd64(base, uint64_t(count));
+        add_count(base, count);
         float values[19] = { sx.r, sx.g, sx.b, sy.r, sy.g, sy.b, sxx.r, sxx.g, sxx.b, sxy.r, sxy.g, sxy.b, syy.r / 1024, syy.g / 1024, syy.b / 1024, // y*y scaled: fixed point headroom
             sd.x, sd.y / 1024, sd.z, sd_negative.x };
         [unroll] for (uint i = 0; i < 19; ++i)
-            sums.InterlockedAdd64(base + (i + 1) * 8, uint64_t(max(values[i], 0.0) * fixed_scale));
+            add_to_sum(base + (i + 1) * 8, max(values[i], 0.0) * fixed_scale);
     }
 }
 
@@ -671,16 +754,31 @@ void glass_filter(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint
 [numthreads(64, 1, 1)]
 void total(uint3 id : SV_DispatchThreadID)
 {
+#if COMPAT
+    uint2 sum = 0;
+    [unroll] for (uint i = 0; i < sum_banks; ++i) sum = sum_added(sum, sums.Load2((i * slot_count * terms + id.x) * 8));
+    sums.Store2(id.x * 8, sum);
+#else
     uint64_t sum = 0;
     [unroll] for (uint i = 0; i < sum_banks; ++i) sum += sums.Load<uint64_t>((i * slot_count * terms + id.x) * 8);
     sums.Store<uint64_t>(id.x * 8, sum);
-    [unroll] for (uint j = 1; j < sum_banks; ++j) sums.Store<uint64_t>((j * slot_count * terms + id.x) * 8, 0);
+#endif
+    [unroll] for (uint j = 1; j < sum_banks; ++j) sums.Store2((j * slot_count * terms + id.x) * 8, 0);
 }
 
 [numthreads(slot_count, 1, 1)]
 void solve(uint3 id : SV_DispatchThreadID)
 {
     uint slot = id.x, base = slot * terms * 8;
+#if COMPAT
+    pair v[terms];
+    [unroll] for (uint i = 0; i < terms; ++i)
+    {
+        v[i] = pair_of(sums.Load2(base + i * 8));
+        sums.Store2(base + i * 8, 0);
+    }
+    v[0] = pair_scaled(v[0], fixed_scale); // a count
+#else
     double v[terms];
     [unroll] for (uint i = 0; i < terms; ++i)
     {
@@ -688,6 +786,7 @@ void solve(uint3 id : SV_DispatchThreadID)
         v[i] = i == 0 ? double(raw) : double(raw) / fixed_scale;
         sums.Store<uint64_t>(base + i * 8, 0);
     }
+#endif
     float4 previous_a = params[slot * params_per_slot], previous_b = params[slot * params_per_slot + 1], previous_q = params[slot * params_per_slot + 2];
     // The screen texture is read times each mesh's brightness relative to the slot's reference: when the reference
     // changed since the stored match was fitted, the match is rescaled to it (the same picture, no jump).
@@ -734,15 +833,25 @@ void solve(uint3 id : SV_DispatchThreadID)
     }
     if (reference > 0) edge_bounds.Store(brightness_fitted + slot * 4, asuint(reference));
     if (flags & 1) previous_a.w = 0;
-    double n = v[0];
+#if COMPAT
+    real n = pair_value(v[0]);
+#else
+    real n = v[0];
+#endif
     if (n < 64) { params[slot * params_per_slot] = previous_a; return; }
     // Per channel: scene = gain * screen + offset (least squares).
-    double mx[3], my[3], variance[3], covariance[3], pooled_variance = 0, pooled_covariance = 0, pooled_scene_variance = 0;
+    real mx[3], my[3], variance[3], covariance[3], pooled_variance = 0, pooled_covariance = 0, pooled_scene_variance = 0;
     [unroll] for (uint c = 0; c < 3; ++c)
     {
+#if COMPAT
+        mx[c] = pair_value(pair_divided(v[1 + c], v[0])); my[c] = pair_value(pair_divided(v[4 + c], v[0]));
+        variance[c] = pair_centred(v[7 + c], v[1 + c], v[1 + c], v[0]); covariance[c] = pair_centred(v[10 + c], v[1 + c], v[4 + c], v[0]);
+        pooled_variance += variance[c]; pooled_covariance += covariance[c]; pooled_scene_variance += max(pair_centred(pair_scaled(v[13 + c], 1024), v[4 + c], v[4 + c], v[0]), 0.0);
+#else
         mx[c] = v[1 + c] / n; my[c] = v[4 + c] / n;
         variance[c] = v[7 + c] / n - mx[c] * mx[c]; covariance[c] = v[10 + c] / n - mx[c] * my[c];
         pooled_variance += variance[c]; pooled_covariance += covariance[c]; pooled_scene_variance += max(v[13 + c] * 1024 / n - my[c] * my[c], 0.0);
+#endif
     }
     // No contrast in the part of the screen's texture in view (e.g. only the blank side of the A380 EFB, at the edge of
     // the view): nothing to learn the brightness from. A screen already matched keeps its match; one never matched stays
@@ -776,14 +885,18 @@ void solve(uint3 id : SV_DispatchThreadID)
     // whose picture is drawn differently), redrawing the texture would show wrong colours, so that screen is left to
     // the upscaler. A screen texture with no contrast (blank, or a tablet whose picture isn't in it) has no moving
     // content to keep sharp, so it is left to the upscaler too.
-    double quality = pooled_variance > 3e-6 && pooled_scene_variance > 1e-9 && pooled_covariance > 0
+    real quality = pooled_variance > 3e-6 && pooled_scene_variance > 1e-9 && pooled_covariance > 0
         ? pooled_covariance * pooled_covariance / (pooled_variance * pooled_scene_variance) : 0.0;
     // The same on fine detail only. Sun glare across a mostly dark screen dwarfs its thin symbols and drags the score
     // above down, but barely touches the detail; a picture the texture doesn't hold still scores low on both.
     // Experimental (dark screen fix): it can also let through a screen whose picture the sim draws differently
     // (reported for the iFly 737 EFB), so it is off by default.
-    double detail_xx = v[16], detail_yy = v[17] * 1024, detail_xy = v[18] - v[19];
-    double detail_quality = pooled_variance > 3e-6 && detail_xx > 0 && detail_yy > 0 && detail_xy > 0
+#if COMPAT
+    real detail_xx = pair_value(v[16]), detail_yy = pair_value(v[17]) * 1024, detail_xy = pair_value(pair_less(v[18], v[19]));
+#else
+    real detail_xx = v[16], detail_yy = v[17] * 1024, detail_xy = v[18] - v[19];
+#endif
+    real detail_quality = pooled_variance > 3e-6 && detail_xx > 0 && detail_yy > 0 && detail_xy > 0
         ? detail_xy * detail_xy / (detail_xx * detail_yy) : 0.0;
     // A swap frame's fit reads brightness_next while the fit pass is still filling it (see brightness_ratio): with meshes at
     // several brightnesses that can put the fit off, so it is only used if it matches well. With one brightness (a screen on
@@ -806,10 +919,10 @@ void solve(uint3 id : SV_DispatchThreadID)
     // the scene's variation the three channels' own fits explain (the fit drawn is per channel too).
     if (painted_slot)
     {
-        double explained = 0;
+        real explained = 0;
         [unroll] for (uint c = 0; c < 3; ++c)
             if (variance[c] > 1e-6 && covariance[c] > 0) explained += covariance[c] * covariance[c] / variance[c];
-        double per_channel = pooled_variance > 3e-6 && pooled_scene_variance > 1e-9 ? min(explained / pooled_scene_variance, 1.0) : 0.0;
+        real per_channel = pooled_variance > 3e-6 && pooled_scene_variance > 1e-9 ? min(explained / pooled_scene_variance, 1.0) : 0.0;
         quality = (flags & 16) ? max(per_channel, detail_quality) : per_channel;
     }
     // Meshes of one texture far apart in brightness and no match: their brightness doesn't explain the picture (A400M: the
@@ -852,7 +965,7 @@ void solve(uint3 id : SV_DispatchThreadID)
     // the digits brighter at the lowest setting than at the highest. About a second to double or halve.
     if (holding && pooled_variance > 3e-6)
     {
-        double weighted = 0;
+        real weighted = 0;
         [unroll] for (uint c = 0; c < 3; ++c) weighted += good_gain[c] * variance[c];
         float held = float(weighted / pooled_variance);
         if (held > 0) good_gain *= exp(0.02 * log(clamp(float(pooled_covariance / pooled_variance) / held, 0.5, 2.0)));
@@ -864,7 +977,7 @@ void solve(uint3 id : SV_DispatchThreadID)
             a[c] = lerp(a[c], held_gain, saturate((hold_from - q) / (hold_from - hold_full)));
             b[c] = float(my[c] - a[c] * mx[c]);
         }
-    double held_variance = 0;
+    real held_variance = 0;
     [unroll] for (uint c = 0; c < 3; ++c) held_variance += good_gain[c] * good_gain[c] * variance[c];
     // Painted screens are not held: their light is the sun's as much as their own (the Fenix A320's FCU and clock), and a
     // gain kept from other light drew the digits far too dim or bright (in the sun the clock's gain went between about 1, 20
@@ -885,7 +998,7 @@ void solve(uint3 id : SV_DispatchThreadID)
     const bool detail_match = !strong && one_level && !painted_slot && !matched_before && q > 0.2 && quality > 0.2 && dq > 0.8 && detail_quality > 0.8;
     if (keep && (strong || detail_match))
     {
-        double strongest = max(variance[0], max(variance[1], variance[2]));
+        real strongest = max(variance[0], max(variance[1], variance[2]));
         float strong_gain = 0, strong_channels = 0;
         [unroll] for (uint c = 0; c < 3; ++c)
             if (variance[c] > 0.05 * strongest) { strong_gain += gain[c]; strong_channels += 1; }

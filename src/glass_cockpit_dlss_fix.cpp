@@ -52,6 +52,7 @@
 #include "pipeline_clone.hpp"
 #include "dxbc.hpp"
 #include "overlay_shaders.h"
+#include "performance.hpp"
 #include "status.hpp"
 #include "version.h"
 
@@ -96,6 +97,7 @@ std::filesystem::path addon_directory;
 ID3D12Device* main_device = nullptr;
 struct DeviceState;
 DeviceState* main_state = nullptr; // the main device's state (the offline test host's cost tick)
+std::mutex state_mutex; // held while the performance thread uses the two above, and while they go
 uint64_t init_tick = 0;
 
 std::atomic<bool> enabled{true}, jitter_positive{true}, tint{false};
@@ -154,6 +156,11 @@ void log(const char* format, ...) {
     va_list args; va_start(args, format); vfprintf(logfile, format, args); va_end(args);
     fputc('\n', logfile); fflush(logfile);
 }
+void glass_log(const char* format, ...) { // for performance.cpp
+    char text[2048];
+    va_list args; va_start(args, format); vsnprintf(text, sizeof(text), format, args); va_end(args);
+    log("%s", text);
+}
 
 constexpr const char* overlay_version = GLASS_VERSION_STRING;
 
@@ -171,8 +178,35 @@ std::string utf8(const wchar_t* text) {
     return buffer;
 }
 
-// Counts a skip and logs the first few occurrences of each skip reason (each call site counts its own).
-#define note(counter, reason) do { static std::atomic<int> logged_{0}; ++(counter); if (logged_++ < 3) log("skip reason=%s", reason); } while (0)
+// Counts a skip, and each reason's skips by themselves; logs the first few of each, and the counts about once a minute
+// while they grow (log_skips).
+struct SkipReason {
+    const char* text;
+    std::atomic<uint64_t> count{0};
+    uint64_t logged = 0;
+    explicit SkipReason(const char* t) : text(t) {}
+};
+std::mutex skip_mutex;
+auto& skip_reasons = *new std::deque<SkipReason>; // not destroyed: the hooks may still run while the process exits
+SkipReason& skip_reason(const char* text) {
+    std::lock_guard lock(skip_mutex);
+    for (auto& r : skip_reasons) if (!std::strcmp(r.text, text)) return r;
+    return skip_reasons.emplace_back(text);
+}
+#define note(counter, reason) do { static SkipReason& reason_ = skip_reason(reason); ++(counter); if (reason_.count.fetch_add(1, std::memory_order_relaxed) < 3) log("skip reason=%s", reason); } while (0)
+void log_skips() {
+    std::string text;
+    {
+        std::lock_guard lock(skip_mutex);
+        for (auto& r : skip_reasons) {
+            const uint64_t count = r.count.load(std::memory_order_relaxed);
+            if (count == r.logged) continue;
+            text += " " + std::string(r.text, std::strcspn(r.text, " ")) + "=" + std::to_string(count) + "(+" + std::to_string(count - r.logged) + ")";
+            r.logged = count;
+        }
+    }
+    if (!text.empty()) log("skips in all (+ since the last such line):%s", text.c_str());
+}
 // Logs a message only the first time (milestones and one-off warnings).
 #define LOG_ONCE(...) do { static std::atomic<bool> logged_{false}; if (!logged_.exchange(true)) log(__VA_ARGS__); } while (0)
 
@@ -220,6 +254,10 @@ struct CpuScope {
 };
 std::atomic<uint64_t> timestamp_frequency{0}; // of the queue the sim presents on (the upscaler runs on it too)
 constexpr UINT max_timed_calls = 256;
+// Timestamps of each call: at its start, and after each of these parts.
+constexpr const char* timed_parts[]{"fit", "match", "glass", "composite", "clear"};
+constexpr UINT timed_part_count = UINT(std::size(timed_parts)), timed_stamps = 8; // per call in the query heap
+std::atomic<double> last_gpu_ms{-1}; // the fix's GPU time per frame, when last measured
 
 struct Stats {
     std::atomic<uint64_t> repeated_calls{0}; // upscaler calls repeated for a frame already fixed (frame generation)
@@ -257,6 +295,54 @@ std::wstring file_company(const wchar_t* path) {
     wchar_t* company = nullptr;
     if (!VerQueryValueW(data.data(), key, reinterpret_cast<void**>(&company), &length) || !company) return {};
     return company;
+}
+
+// What the sim's GPU can do, as far as the fix depends on it.
+void log_gpu_caps(ID3D12Device* device) {
+    D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_7};
+    while (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model))) && model.HighestShaderModel > D3D_SHADER_MODEL_6_0)
+        model.HighestShaderModel = D3D_SHADER_MODEL(model.HighestShaderModel - 1); // a runtime that doesn't know the newer ones
+    D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 o9{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS11 o11{};
+    D3D12_FEATURE_DATA_ARCHITECTURE a{};
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o));
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1));
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &o9, sizeof(o9));
+    device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, &o11, sizeof(o11));
+    device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &a, sizeof(a));
+    log("gpu caps shader_model=%u.%u double=%d int64=%d int64_atomics_typed=%d int64_atomics_heap=%d wave_lanes=%u-%u typed_uav_load=%d binding_tier=%d shared_memory=%d",
+        model.HighestShaderModel >> 4, model.HighestShaderModel & 15, o.DoublePrecisionFloatShaderOps, o1.Int64ShaderOps, o9.AtomicInt64OnTypedResourceSupported,
+        o11.AtomicInt64OnDescriptorHeapResourceSupported, o1.WaveLaneCountMin, o1.WaveLaneCountMax, o.TypedUAVLoadAdditionalFormats, int(o.ResourceBindingTier), a.UMA);
+}
+// Once, when everything has loaded: Windows compatibility settings of the sim, and DLLs next to it that Windows didn't load
+// (with "Disable fullscreen optimizations" ticked, Windows loads its own version.dll and not the one next to the sim).
+void log_environment() {
+    wchar_t exe[MAX_PATH]{}, text[512]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (GetEnvironmentVariableW(L"__COMPAT_LAYER", text, 512)) log("environment compatibility layer: %ls", text);
+    for (const HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        DWORD size = sizeof(text);
+        if (RegGetValueW(hive, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers", exe, RRF_RT_REG_SZ, nullptr, text, &size) == ERROR_SUCCESS)
+            log("environment Windows compatibility settings of the sim (%s): %ls", hive == HKEY_CURRENT_USER ? "this user" : "all users", text);
+    }
+    const auto folder = std::filesystem::path(exe).parent_path();
+    std::error_code error;
+    for (const wchar_t* name : {L"dxgi.dll", L"version.dll", L"winmm.dll", L"d3d12.dll"}) {
+        if (!std::filesystem::exists(folder / name, error)) continue;
+        // By the module's own path: a DLL of that name from the Windows folder can be loaded as well.
+        HMODULE modules[1024]; DWORD bytes = 0;
+        bool loaded = false;
+        if (EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes))
+            for (DWORD i = 0; i < std::min<DWORD>(bytes / sizeof(HMODULE), 1024) && !loaded; ++i) {
+                wchar_t path[MAX_PATH]{};
+                // The same file under another path (the Store version's folder has two): compared as files, only those by that name.
+                loaded = GetModuleFileNameW(modules[i], path, MAX_PATH) && _wcsicmp(std::filesystem::path(path).filename().c_str(), name) == 0 &&
+                    std::filesystem::equivalent(path, folder / name, error);
+            }
+        log("environment %ls next to the sim: %s", name, loaded ? "loaded" : "NOT loaded by Windows (another one of that name is, or nothing asked for it)");
+    }
 }
 
 // Logs DLSS/Streamline/ReShade-related modules once each, with version and path (helps spot missing DLSS or conflicts).
@@ -415,6 +501,7 @@ const std::pair<const unsigned char*, size_t>& map_shader(const DisplayPipeline&
     return map_shader(pipeline.vr, pipeline.screen_t0, slot);
 }
 
+void request_display_passes() noexcept; // the compute passes (below)
 // Variant PSOs are compiled on a worker thread; draws are skipped (not stalled) until theirs is ready.
 std::mutex work_mutex;
 std::condition_variable work_ready;
@@ -582,7 +669,10 @@ void pipeline_created(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_
     for (size_t i = 0; i < max_pipelines; ++i) if (!pipeline_keys[i].load()) {
         pipeline_values[i] = copy;
         pipeline_keys[i].store(reinterpret_cast<uint64_t>(pso), std::memory_order_release);
-        if (stats.display_pipelines++ == 0) log("milestone cockpit display shader found (glass cockpit screens can be recognised)");
+        if (stats.display_pipelines++ == 0) {
+            log("milestone cockpit display shader found (glass cockpit screens can be recognised)");
+            request_display_passes();
+        }
         const auto func = desc.DepthStencilState.DepthFunc;
         const int direction = !desc.DepthStencilState.DepthEnable ? 0
             : func == D3D12_COMPARISON_FUNC_GREATER || func == D3D12_COMPARISON_FUNC_GREATER_EQUAL ? 1
@@ -656,7 +746,7 @@ std::unordered_map<Signature, Texture, SignatureHash> signatures;
 // And the bytes recorded for each: without them, its destruction searched through all textures' under the lock every draw takes.
 std::unordered_map<ID3D12Resource*, std::vector<Signature>> known_textures;
 std::array<std::atomic<ID3D12Resource*>, slot_count> slot_resources{};
-UINT descriptor_size = 0;
+UINT descriptor_size = 0, descriptor_shift = 64; // and as a power of two (64: it isn't one)
 std::string hex(const Signature& s) {
     char text[129]{};
     for (size_t i = 0; i < std::min<size_t>(descriptor_size, s.bytes.size()); ++i) snprintf(text + i * 2, 3, "%02x", s.bytes[i]);
@@ -820,6 +910,8 @@ void forget_painting_copy(ID3D12Resource* painting) {
 // never writes the same descriptors from two threads at once (D3D12 rule), so neither do the mirrors.
 std::atomic<bool> track_descriptors{false};
 bool force_tracking = false; // offline test: identify textures by tracking only
+bool fixture_host = false; // the offline test host
+bool perf_in_fixture = false; // offline test: the performance thread too
 bool software_gpu = false; // offline test: the software GPU as the sim's
 struct MirrorHeap { uintptr_t start = 0, end = 0; std::unique_ptr<std::atomic<uint32_t>[]> ids; };
 struct HeapRange { uintptr_t start = 0, end = 0; std::atomic<uint32_t>* ids = nullptr; };
@@ -846,20 +938,29 @@ std::mutex texture_ids_mutex;
 std::map<std::pair<ID3D12Resource*, DXGI_FORMAT>, uint32_t> texture_id_of;
 
 // The heap last found, per thread and per use: a copy reads one heap (a staging heap) and writes another (the
-// shader-visible one), so one cache for both would miss on nearly every copy and search twice.
-struct HeapCache { uint64_t generation = 0; HeapRange heap; };
+// shader-visible one), so one cache for both would miss on nearly every copy and search twice. Where the copies go from one
+// staging heap to the next, the heaps found before, by the address's 256 KB block (the search was more than half of a copy's
+// cost there). The last one first: in the sim's busy caches one line is what stays at hand.
+struct HeapCacheEntry { uint64_t generation = 0; HeapRange heap; };
+struct HeapCache { HeapCacheEntry last; std::array<HeapCacheEntry, 64> found{}; };
 thread_local HeapCache dest_heap_cache, source_heap_cache;
 // The mirror entry of the descriptor at `address` (span bytes from there must be in the same heap), or nullptr.
 std::atomic<uint32_t>* mirror_ids(uintptr_t address, size_t span, HeapCache& cache) {
     const auto latest = heap_generation.load(std::memory_order_acquire);
     if (!latest) return nullptr;
-    if (cache.generation != latest || address < cache.heap.start || address + span > cache.heap.end) {
-        const auto& heaps = heap_snapshot.load(std::memory_order_acquire)->heaps;
-        auto it = std::upper_bound(heaps.begin(), heaps.end(), address, [](uintptr_t a, const HeapRange& h) { return a < h.start; });
-        if (it == heaps.begin() || address + span > (--it)->end) return nullptr;
-        cache.generation = latest; cache.heap = *it; // valid for this snapshot (see RetiredHeaps)
+    const auto holds = [&](const HeapCacheEntry& e) { return e.generation == latest && address >= e.heap.start && address + span <= e.heap.end; };
+    if (!holds(cache.last)) {
+        auto& entry = cache.found[(address >> 18) % 64];
+        if (!holds(entry)) {
+            const auto& heaps = heap_snapshot.load(std::memory_order_acquire)->heaps;
+            auto it = std::upper_bound(heaps.begin(), heaps.end(), address, [](uintptr_t at, const HeapRange& h) { return at < h.start; });
+            if (it == heaps.begin() || address + span > (--it)->end) return nullptr;
+            entry.generation = latest; entry.heap = *it; // valid for this snapshot (see RetiredHeaps)
+        }
+        cache.last = entry;
     }
-    return cache.heap.ids + (address - cache.heap.start) / descriptor_size;
+    const size_t offset = address - cache.last.heap.start;
+    return cache.last.heap.ids + (descriptor_shift < 64 ? offset >> descriptor_shift : offset / descriptor_size);
 }
 // Under heaps_mutex: the next snapshot. The heaps left out of it go with the one it replaces.
 void publish_heaps(std::unique_ptr<HeapSnapshot> next, const std::vector<const std::atomic<uint32_t>*>& left_out) {
@@ -1156,6 +1257,16 @@ struct Map {
     uint64_t repeat_seen = 0;
 };
 
+// The compute passes, compiled on a thread of their own (see request_passes).
+constexpr size_t pass_count = 9;
+struct Passes {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12RootSignature> root;
+    std::array<ComPtr<ID3D12PipelineState>, pass_count> passes;
+    std::atomic<int> state{0}; // 0: compiling, 1: ready, 2: failed
+};
+std::mutex passes_mutex;
+
 struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
     ID3D12Device* native = nullptr;
     // Each screen slot's view for the composite, made when the slot takes its texture (the sim is drawing with it then) and
@@ -1186,7 +1297,8 @@ struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
     std::mutex composite_mutex;
     bool composite_ready = false, composite_failed = false, accumulators_zeroed = false, output_readable = false;
     ComPtr<ID3D12RootSignature> root;
-    std::array<ComPtr<ID3D12PipelineState>, 9> passes; // zero, fit, solve, composite, clear, glass_filter, restore, total, bounds
+    std::array<ComPtr<ID3D12PipelineState>, pass_count> passes; // see pass_code
+    std::shared_ptr<Passes> compiled; // under passes_mutex: the same while they compile, and afterwards
     ComPtr<ID3D12DescriptorHeap> heap, scratch;
     ComPtr<ID3D12Resource> sums, params, edge_bounds;
     ComPtr<ID3D12Resource> params_readback; // brightness match per screen, copied out now and then for the log
@@ -1377,6 +1489,7 @@ void on_init_device(api::device* device) {
     auto state = device->create_private_data<DeviceState>();
     state->native = native;
     descriptor_size = size;
+    descriptor_shift = std::has_single_bit(size) ? UINT(std::countr_zero(size)) : 64;
     main_device = native;
     main_state = state;
     D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -1402,6 +1515,7 @@ void on_init_device(api::device* device) {
         log("descriptor tracking hooks=%d (screen textures are followed through descriptor copies)", tracking);
     }
     log("device native=%p pso_hooks=%d descriptor_size=%u", state->native, hooked, descriptor_size);
+    log_gpu_caps(native);
     install_ngx();
     install_ngx_proxies();
     install_ffx();
@@ -1432,6 +1546,7 @@ void on_init_pipeline(api::device*, api::pipeline_layout, uint32_t count, const 
 
 void on_destroy_device(api::device* device) {
     if (auto state = device->get_private_data<DeviceState>()) {
+        std::lock_guard lock(state_mutex); // the performance thread may be reading it
         if (main_state == state) { main_state = nullptr; main_device = nullptr; }
         device->destroy_private_data<DeviceState>();
     }
@@ -2015,27 +2130,27 @@ bool replay_painted(ListState& state, const glass::Draw& draw) noexcept try {
     }
     if (known != reg) pipeline.painted_register.store(reg, std::memory_order_relaxed);
     ++stats.painted_draws;
-    const auto skip = [](const char* reason) {
-        static std::atomic<int> logged{0};
+    const auto skip = [](SkipReason& reason) {
         ++stats.painted_skipped;
-        if (logged++ < 4) log("painted skip reason=%s", reason);
+        if (reason.count.fetch_add(1, std::memory_order_relaxed) < 2) log("painted skip reason=%s", reason.text);
         return false;
     };
-    if (state.in_pass || (!state.target_count && !pipeline.rov) || !draw.count || !draw.instances) return skip("render_pass_or_targets");
-    if (!state.depth.ptr && pipeline.desc.DSVFormat != DXGI_FORMAT_UNKNOWN) return skip("depth_unbound");
-    if (state.layout != reinterpret_cast<uint64_t>(pipeline.root.Get())) return skip("root_layout");
+#define painted_skip(reason) do { static SkipReason& reason_ = skip_reason("painted_" reason); return skip(reason_); } while (0)
+    if (state.in_pass || (!state.target_count && !pipeline.rov) || !draw.count || !draw.instances) painted_skip("render_pass_or_targets");
+    if (!state.depth.ptr && pipeline.desc.DSVFormat != DXGI_FORMAT_UNKNOWN) painted_skip("depth_unbound");
+    if (state.layout != reinterpret_cast<uint64_t>(pipeline.root.Get())) painted_skip("root_layout");
     UINT width = 0, height = 0;
     if (pipeline.rov) {
         // A decal with no render target: the map at the size the scissor covers, if the upscaler renders at that size.
-        if (!state.scissor_known || state.scissor.left || state.scissor.top) return skip("decal_size_unknown");
+        if (!state.scissor_known || state.scissor.left || state.scissor.top) painted_skip("decal_size_unknown");
         width = UINT(state.scissor.right); height = UINT(state.scissor.bottom);
-        if (!upscaler_render_size(width, height)) return skip("decal_not_at_render_size");
+        if (!upscaler_render_size(width, height)) painted_skip("decal_not_at_render_size");
     } else {
         // No VR (layered targets): the plain map shader has no per-view layer. Any size otherwise, as for display draws
         // (the composite only uses the map at the upscaler's render size).
         const auto target = state.list->get_device()->get_resource_from_view({state.targets[0].ptr});
-        if (!target.handle) return skip("target_unknown");
-        if (reinterpret_cast<ID3D12Resource*>(target.handle)->GetDesc().DepthOrArraySize != 1) return skip("layered_target");
+        if (!target.handle) painted_skip("target_unknown");
+        if (reinterpret_cast<ID3D12Resource*>(target.handle)->GetDesc().DepthOrArraySize != 1) painted_skip("layered_target");
     }
     if (painting_stays_black(texture.resource)) return false;
     // The mesh: where its indices start in the game's buffers (each readout is a node of its own).
@@ -2044,7 +2159,7 @@ bool replay_painted(ListState& state, const glass::Draw& draw) noexcept try {
     ID3D12Resource* const painting = texture.resource;
     texture = painting_copy(state, texture);
     const int slot = slot_of(texture.resource, texture.format, mesh);
-    if (slot < 0) return skip("slots_full");
+    if (slot < 0) painted_skip("slots_full");
     {
         static std::mutex draws_mutex;
         static std::set<std::pair<ID3D12Resource*, uint64_t>> draws;
@@ -2382,7 +2497,17 @@ bool on_draw_indexed(api::command_list* list, uint32_t count, uint32_t instances
 
 // ---------------------------------------------------------------------------------------------------------------
 // Composite after DLSS.
-bool create_composite(DeviceState& d) {
+struct PassCode { const char* name; const unsigned char* code; size_t size; const unsigned char* plain; size_t plain_size; };
+// plain: the same without 64-bit integers, 64-bit atomics and double precision (see COMPAT in overlay.hlsl).
+const std::array<PassCode, pass_count> pass_code{{
+    {"zero", cs_zero, sizeof(cs_zero), nullptr, 0}, {"fit", cs_fit, sizeof(cs_fit), cs_fit_plain, sizeof(cs_fit_plain)},
+    {"solve", cs_solve, sizeof(cs_solve), cs_solve_plain, sizeof(cs_solve_plain)}, {"composite", cs_composite, sizeof(cs_composite), nullptr, 0},
+    {"clear", cs_clear, sizeof(cs_clear), nullptr, 0}, {"glass_filter", cs_glass_filter, sizeof(cs_glass_filter), nullptr, 0},
+    {"restore", cs_restore, sizeof(cs_restore), nullptr, 0}, {"total", cs_total, sizeof(cs_total), cs_total_plain, sizeof(cs_total_plain)},
+    {"bounds", cs_bounds, sizeof(cs_bounds), nullptr, 0}}};
+bool plain_passes = false; // offline test: as on a GPU without 64-bit integers or double precision
+std::atomic<bool> hold_passes{false}; // offline test: as while the passes compile
+bool compile_passes(Passes& p) noexcept try {
     D3D12_DESCRIPTOR_RANGE ranges[6]{
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, uav_base, 0, 0, 0},
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, uav_base},
@@ -2402,15 +2527,56 @@ bool create_composite(DeviceState& d) {
         D3D12_SHADER_VISIBILITY_ALL};
     D3D12_ROOT_SIGNATURE_DESC desc{3, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> blob, error;
-    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
-        FAILED(d.native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&d.root)))) return false;
-    const std::array<std::pair<const unsigned char*, size_t>, 9> code{{
-        {cs_zero, sizeof(cs_zero)}, {cs_fit, sizeof(cs_fit)}, {cs_solve, sizeof(cs_solve)}, {cs_composite, sizeof(cs_composite)}, {cs_clear, sizeof(cs_clear)},
-        {cs_glass_filter, sizeof(cs_glass_filter)}, {cs_restore, sizeof(cs_restore)}, {cs_total, sizeof(cs_total)}, {cs_bounds, sizeof(cs_bounds)}}};
-    for (size_t i = 0; i < code.size(); ++i) {
-        D3D12_COMPUTE_PIPELINE_STATE_DESC p{d.root.Get(), {code[i].first, code[i].second}};
-        if (FAILED(d.native->CreateComputePipelineState(&p, IID_PPV_ARGS(&d.passes[i])))) return false;
+    HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error);
+    if (SUCCEEDED(hr)) hr = p.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&p.root));
+    if (FAILED(hr)) { log("ERROR the passes' root signature failed, hr=0x%lx", hr); return false; }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+    p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+    p.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1));
+    bool plain = plain_passes || !options.DoublePrecisionFloatShaderOps || !options1.Int64ShaderOps;
+    if (plain) log("note the passes without 64-bit integers and double precision are used (this GPU: int64=%d double=%d)", options1.Int64ShaderOps, options.DoublePrecisionFloatShaderOps);
+    const auto create = [&](size_t i, bool plain_one) {
+        const auto& c = pass_code[i];
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{p.root.Get(), {plain_one ? c.plain : c.code, plain_one ? c.plain_size : c.size}};
+        return p.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(p.passes[i].ReleaseAndGetAddressOf()));
+    };
+    for (size_t i = 0; i < pass_code.size(); ++i) {
+        hr = create(i, plain && pass_code[i].plain);
+        if (FAILED(hr) && pass_code[i].plain && !plain) {
+            // The driver says it has them and then refuses: all three without (their sums have the same layout either way).
+            log("note pass %s refused, hr=0x%lx: the passes without 64-bit integers and double precision are used", pass_code[i].name, hr);
+            plain = true;
+            hr = S_OK;
+            for (size_t k = 0; k <= i && SUCCEEDED(hr); ++k) if (pass_code[k].plain) hr = create(k, true);
+        }
+        if (FAILED(hr)) { log("ERROR pass %s failed, hr=0x%lx (shader model 6.6 needed; see the gpu caps line)", pass_code[i].name, hr); return false; }
     }
+    return true;
+} catch (...) { return false; }
+// Compiles them on a thread of their own, asked for as soon as the sim makes its first cockpit display pipeline (long before
+// the first screen is drawn): in the sim's frame it took up to 1.8 seconds, the moment the first screen appeared.
+std::shared_ptr<Passes> request_passes(DeviceState& d) {
+    std::lock_guard lock(passes_mutex);
+    if (d.compiled) return d.compiled;
+    d.compiled = std::make_shared<Passes>();
+    d.compiled->device = d.native;
+    std::thread([p = d.compiled] {
+        SetThreadDescription(GetCurrentThread(), L"Glass cockpit fix: passes");
+        const uint64_t began = GetTickCount64();
+        const bool made = compile_passes(*p);
+        p->device.Reset();
+        log("the passes %s in %llu ms", made ? "compiled" : "FAILED to compile", GetTickCount64() - began);
+        p->state = made ? 1 : 2;
+        p->state.notify_all();
+    }).detach();
+    return d.compiled;
+}
+void request_display_passes() noexcept try { if (main_state) request_passes(*main_state); } catch (...) {}
+
+bool create_composite(DeviceState& d, const Passes& p) {
+    d.root = p.root;
+    d.passes = p.passes;
     D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ring_size * descriptors_per_frame, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(d.native->CreateDescriptorHeap(&h, IID_PPV_ARGS(&d.heap)))) return false;
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
@@ -2430,8 +2596,8 @@ bool create_composite(DeviceState& d) {
     buffer.Width = 1024; // from the call counters on: brightness references, occluded pixels per call
     if (FAILED(d.native->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&d.diag_readback))))
         d.diag_readback = nullptr;
-    D3D12_QUERY_HEAP_DESC queries{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, max_timed_calls * 2, 0};
-    buffer.Width = max_timed_calls * 2 * sizeof(uint64_t);
+    D3D12_QUERY_HEAP_DESC queries{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, max_timed_calls * timed_stamps, 0};
+    buffer.Width = max_timed_calls * timed_stamps * sizeof(uint64_t);
     if (FAILED(d.native->CreateQueryHeap(&queries, IID_PPV_ARGS(&d.timestamps))) ||
         FAILED(d.native->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&d.timestamps_readback))))
         d.timestamps = nullptr, d.timestamps_readback = nullptr; // diagnostics only
@@ -2565,13 +2731,61 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept;
 
 DXGI_FORMAT typed(DXGI_FORMAT format) { return DXGI_FORMAT(api::format_to_default_typed(api::format(format))); }
 
+void painting_readbacks(bool gpu_done) noexcept;
+// How the sim runs (performance.cpp): its own thread writes a perf line a minute and runs the performance test.
+std::string sizes_text() {
+    size_t textures, views, described, ids, heaps, copies = 0, map_count = 0, retired = 0;
+    { std::shared_lock lock(textures_mutex); textures = known_textures.size(); views = signatures.size(); }
+    { std::lock_guard lock(diag_mutex); described = diag_views.size(); }
+    { std::lock_guard lock(texture_ids_mutex); ids = texture_id_of.size(); }
+    { std::lock_guard lock(heaps_mutex); heaps = heap_storage.size(); }
+    for (int c = 0; c < painting_copy_count.load(std::memory_order_acquire); ++c) copies += painting_copies[c].painting.load() != nullptr;
+    const auto painted = painted_views.load(std::memory_order_acquire);
+    uint64_t bytes = 0;
+    {
+        std::lock_guard state_lock(state_mutex);
+        std::vector<ComPtr<ID3D12Resource>> resources;
+        if (main_state) {
+            std::lock_guard composite_lock(main_state->composite_mutex); // some of them are made and replaced under it
+            std::lock_guard lock(main_state->maps_mutex);
+            map_count = main_state->maps.size(); retired = main_state->retired_maps.size();
+            for (const auto& m : main_state->maps)
+                for (const auto& r : {m->texture, m->tiles, m->residual, m->glass_spread, m->glass_history, m->glass_history_uv, m->painted_history, m->history, m->history_uv, m->repeat_fixed})
+                    if (r) resources.push_back(r);
+        }
+        for (const auto& r : resources) {
+            const auto desc = r->GetDesc();
+            bytes += main_state->native->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+        }
+    }
+    char text[320];
+    snprintf(text, sizeof(text), "fix: textures=%zu views=%zu described=%zu tracked_ids=%zu tracked_heaps=%zu painted_views=%zu painted_copies=%zu maps=%zu(+%zu) map_mb=%llu", textures, views, described, ids,
+        heaps, painted ? painted->views.size() : 0, copies, map_count, retired, bytes >> 20);
+    return text;
+}
+void upscaler_seen(ID3D12Resource* output, float jitter_x, float jitter_y) {
+    static std::once_flag started;
+    std::call_once(started, [] {
+        if (fixture_host && !perf_in_fixture) return;
+        glass::perf::start({&glass_log, [] { return enabled.load(); },
+            [](bool on) { if (on && !enabled) ++generation; enabled = on; },
+            [](LUID& luid) { std::lock_guard lock(state_mutex); if (main_device) luid = main_device->GetAdapterLuid(); return main_device != nullptr; },
+            [] { return last_gpu_ms.load(); }, &sizes_text, [] { painting_readbacks(false); }});
+    });
+    if (!output) return;
+    const auto o = output->GetDesc();
+    glass::perf::upscaler_call(jitter_x, jitter_y, unsigned(o.Width), o.Height);
+}
+
 void composite_dlss(ID3D12GraphicsCommandList* supplied, const NVSDK_NGX_Parameter* params) noexcept try {
-    if (!supplied || !params || !enabled.load(std::memory_order_relaxed)) return;
+    if (!supplied || !params) return;
+    const bool on = enabled.load(std::memory_order_relaxed);
     unsigned render_w = 0, render_h = 0, base[6]{};
     float jitter_x = 0, jitter_y = 0;
     if (params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &render_w) != NVSDK_NGX_Result_Success ||
         params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &render_h) != NVSDK_NGX_Result_Success) {
-        note(stats.composite_skipped, "dlss_render_size_missing (not a DLSS Super Resolution call?)"); return;
+        if (on) note(stats.composite_skipped, "dlss_render_size_missing (not a DLSS Super Resolution call?)");
+        return;
     }
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, &base[0]);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, &base[1]);
@@ -2580,6 +2794,8 @@ void composite_dlss(ID3D12GraphicsCommandList* supplied, const NVSDK_NGX_Paramet
     params->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &jitter_x);
     params->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &jitter_y);
     auto colour = ngx_resource(*params, NVSDK_NGX_Parameter_Color), output = ngx_resource(*params, NVSDK_NGX_Parameter_Output);
+    upscaler_seen(output, jitter_x, jitter_y);
+    if (!on) return;
     {
         // The first calls of every render size in detail: shows how the sim lays out views (one per eye in VR, side by
         // side, arrays...).
@@ -2627,7 +2843,9 @@ D3D12_RESOURCE_STATES d3d12_state(uint32_t ffx) {
 }
 
 void composite_fsr(const ffxDispatchDescUpscale& desc) noexcept try {
-    if (!desc.commandList || !enabled.load(std::memory_order_relaxed)) return;
+    if (!desc.commandList) return;
+    upscaler_seen(static_cast<ID3D12Resource*>(desc.output.resource), desc.jitterOffset.x, desc.jitterOffset.y);
+    if (!enabled.load(std::memory_order_relaxed)) return;
     Upscale u{"FSR", static_cast<ID3D12Resource*>(desc.color.resource), static_cast<ID3D12Resource*>(desc.output.resource),
         desc.renderSize.width, desc.renderSize.height, desc.jitterOffset.x, desc.jitterOffset.y,
         d3d12_state(desc.color.state), d3d12_state(desc.output.state)};
@@ -3140,10 +3358,28 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     std::lock_guard lock(d.composite_mutex);
     if (!d.composite_ready) {
         if (d.composite_failed) return;
-        d.composite_ready = create_composite(d);
+        const auto passes = request_passes(d);
+        if (fixture_host && !hold_passes) passes->state.wait(0); // offline: the first frame counts
+        const int compiled = hold_passes ? 0 : passes->state.load();
+        if (!compiled) {
+            // Not compiled yet (the first screen came early, or the driver is slow): the screens stay the upscaler's. They are in
+            // the map already: empty it, or they would still be drawn there once the passes are ready.
+            bool drawn;
+            { std::lock_guard maps_lock(d.maps_mutex); drawn = map->initialised; }
+            if (drawn) {
+                constexpr float zero[4]{};
+                const auto list12 = reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+                transition(list12, map->texture.Get(), map_resting, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list12->ClearRenderTargetView(map->rtv->GetCPUDescriptorHandleForHeapStart(), zero, 0, nullptr);
+                transition(list12, map->texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, map_resting);
+            }
+            note(stats.composite_skipped, "passes_still_compiling");
+            return;
+        }
+        d.composite_ready = compiled == 1 && create_composite(d, *passes);
         log("%s output format=%u readable=%d (sharp glass detail from the upscaled image)", u.name, unsigned(out_format), output_readable);
         d.composite_failed = !d.composite_ready;
-        log(d.composite_ready ? "composite_init ok" : "ERROR composite_init failed (shader model 6.6 / 64-bit atomics unsupported?) - overlay disabled");
+        log(d.composite_ready ? "composite_init ok" : "ERROR composite_init failed (see the lines above) - overlay disabled");
         if (!d.composite_ready) return;
     }
     // Frame generation: a repeated upscaler call for the same frame gets the first call's fixed pixels copied back (see
@@ -3351,7 +3587,8 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     }
     const UINT timed = measuring.load(std::memory_order_relaxed) && d.timestamps && d.timed_calls < max_timed_calls ? ++d.timed_calls : 0;
     if (timed) d.timed_kind[timed - 1] = uint8_t(repeat ? 1 : 0);
-    if (timed) native->EndQuery(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * 2);
+    const auto stamp = [&](UINT part) { if (timed) native->EndQuery(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * timed_stamps + part); };
+    stamp(0);
     // Frame generation: a repeated upscaler call for the frame just fixed, with exactly what the first call's composite pass
     // was given (the screen capture bit aside). Bit 22: the same frame again.
     if (repeat) {
@@ -3376,13 +3613,16 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         native->SetPipelineState(d.passes[7].Get()); // the fit's sums added up
         native->Dispatch(slot_count * 20 / 64, 1, 1);
         uav_barrier(native);
+        stamp(1);
         native->SetPipelineState(d.passes[2].Get());
         native->Dispatch(1, 1, 1);
         uav_barrier(native); // the glass filter reads this frame's brightness match (painted readouts' light)
+        stamp(2);
         native->SetPipelineState(d.passes[5].Get());
         native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
         uav_barrier(native);
-    }
+        stamp(3);
+    } else for (UINT part = 1; part <= 3; ++part) stamp(part);
     if (d.params_readback && !repeat) {
         const uint64_t now = ++d.readback_calls;
         log_brightness(d);
@@ -3430,6 +3670,7 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
             }
         }
     }
+    stamp(4);
     // Not for a repeated call: the map was cleared after the first call already, and the call number stays (the learnt
     // edges' halves turn with it).
     if (!repeat) {
@@ -3487,8 +3728,9 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     }
     if (!repeat) ++d.diag_index;
     if (timed) {
-        native->EndQuery(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * 2 + 1);
-        native->ResolveQueryData(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * 2, 2, d.timestamps_readback.Get(), uint64_t(timed - 1) * 2 * sizeof(uint64_t));
+        stamp(timed_part_count);
+        native->ResolveQueryData(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * timed_stamps, timed_part_count + 1, d.timestamps_readback.Get(),
+            uint64_t(timed - 1) * timed_stamps * sizeof(uint64_t));
     }
     if (capturing) {
         capture_copy(d.native, native, output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out_format, "3-after-fix", capture);
@@ -3883,7 +4125,8 @@ void load_settings() {
     }
 }
 void save_settings() {
-    WritePrivateProfileStringW(L"overlay", L"enabled", enabled ? L"1" : L"0", settings_path().c_str());
+    const int before_test = glass::perf::overlay_before_test(); // the performance test switches the fix, but not the setting
+    WritePrivateProfileStringW(L"overlay", L"enabled", (before_test >= 0 ? before_test != 0 : enabled.load()) ? L"1" : L"0", settings_path().c_str());
     WritePrivateProfileStringW(L"overlay", L"jitter_positive", jitter_positive ? L"1" : L"0", settings_path().c_str());
     WritePrivateProfileStringW(L"overlay", L"line_smoothing", std::to_wstring(smoothing_percent.load()).c_str(), settings_path().c_str());
     WritePrivateProfileStringW(L"overlay", L"extra_smoothing", extra_smoothing.load() ? L"1" : L"0", settings_path().c_str());
@@ -3912,15 +4155,19 @@ void save_settings() {
 // The offline test host has no swapchain; it calls this through GlassFixCostTick with a short window.
 uint64_t cost_window = 120, cost_delay = 30, cost_spacing_ms = 10000;
 void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
-    static uint64_t next_window = 0, window_start = 0, report_at = 0, frames = 0;
+    static uint64_t window_tick = 0, window_start = 0, report_at = 0, frames = 0;
+    static int windows = 0;
     static LARGE_INTEGER started{}, ended{};
     const uint64_t tick = GetTickCount64();
     if (!timestamp_frequency.load(std::memory_order_relaxed)) {
         UINT64 frequency = 0;
         if (queue && SUCCEEDED(queue->GetTimestampFrequency(&frequency))) timestamp_frequency = frequency;
     }
-    if (!measuring && !report_at && tick >= next_window) {
-        next_window = tick + cost_spacing_ms;
+    // Every ten seconds, after about five minutes every thirty (measuring isn't free itself), and every five in the performance test.
+    const uint64_t spacing = glass::perf::overlay_before_test() >= 0 ? cost_spacing_ms / 2 : windows > 30 ? 3 * cost_spacing_ms : cost_spacing_ms;
+    if (!measuring && !report_at && (!windows || tick - window_tick >= spacing)) {
+        window_tick = tick;
+        ++windows;
         for (auto& t : cpu_ticks) t = 0;
         for (auto& c : cpu_calls) c = 0;
         for (auto& s : cpu_samples) s = 0;
@@ -3948,23 +4195,28 @@ void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
             cpu_total += ms;
             snprintf(cpu + strlen(cpu), sizeof(cpu) - strlen(cpu), " %s=%.3f(%llu)", cpu_slot_names[i], ms, cpu_calls[i].load() / frames);
         }
-        char gpu[320] = "gpu=unavailable";
+        char gpu[480] = "gpu=unavailable";
+        last_gpu_ms = -1;
         const uint64_t frequency = timestamp_frequency.load();
         if (d && d->timestamps_readback && frequency) {
             std::lock_guard lock(d->composite_mutex);
             const UINT calls = d->timed_calls;
             uint64_t* stamps = nullptr;
-            const D3D12_RANGE range{0, SIZE_T(calls) * 2 * sizeof(uint64_t)};
+            const D3D12_RANGE range{0, SIZE_T(calls) * timed_stamps * sizeof(uint64_t)};
             if (calls && SUCCEEDED(d->timestamps_readback->Map(0, &range, reinterpret_cast<void**>(&stamps)))) {
                 double sum = 0, worst = 0; UINT valid = 0;
-                double kind_sum[2]{}; UINT kind_count[2]{};
+                double kind_sum[2]{}, part_sum[timed_part_count]{}; UINT kind_count[2]{};
                 for (UINT i = 0; i < calls; ++i) {
-                    if (stamps[i * 2 + 1] <= stamps[i * 2]) continue;
-                    const double ms = double(stamps[i * 2 + 1] - stamps[i * 2]) * 1000.0 / double(frequency);
+                    const uint64_t* const s = stamps + i * timed_stamps;
+                    if (s[timed_part_count] <= s[0]) continue;
+                    const double ms = double(s[timed_part_count] - s[0]) * 1000.0 / double(frequency);
                     if (ms > 100) continue; // not finished or garbage
                     sum += ms; worst = std::max(worst, ms); ++valid;
                     const unsigned kind = std::min<unsigned>(d->timed_kind[i], 1);
                     kind_sum[kind] += ms; ++kind_count[kind];
+                    if (kind == 0)
+                        for (UINT part = 0; part < timed_part_count; ++part)
+                            if (s[part + 1] > s[part]) part_sum[part] += double(s[part + 1] - s[part]) * 1000.0 / double(frequency);
                 }
                 const D3D12_RANGE none{0, 0};
                 d->timestamps_readback->Unmap(0, &none);
@@ -3975,9 +4227,13 @@ void measure_cost(ID3D12CommandQueue* queue, DeviceState* d, uint64_t now) {
                         kind_count[1] ? kind_sum[1] / kind_count[1] : 0.0, kind_count[1]);
                 else if (valid) snprintf(gpu, sizeof(gpu), "gpu_ms_per_frame=%.3f (per upscaler call avg=%.3f max=%.3f, %u calls)", sum / double(frames), sum / valid, worst, valid);
                 else snprintf(gpu, sizeof(gpu), "gpu=no finished samples (%u calls)", calls);
+                if (valid) last_gpu_ms = sum / double(frames);
+                for (UINT part = 0; part < timed_part_count && kind_count[0]; ++part)
+                    snprintf(gpu + strlen(gpu), sizeof(gpu) - strlen(gpu), "%s%s=%.3f%s", part ? " " : " parts[", timed_parts[part], part_sum[part] / kind_count[0],
+                        part + 1 == timed_part_count ? "]" : "");
             } else if (!calls) snprintf(gpu, sizeof(gpu), "gpu=no upscaler calls drawn");
         }
-        log("cost frames=%llu fps=%.1f cpu_ms_per_frame=%.3f [%s ] %s", frames, seconds > 0 ? double(frames) / seconds : 0.0, cpu_total, cpu + 1, gpu);
+        log("cost frames=%llu overlay=%d fps=%.1f cpu_ms_per_frame=%.3f [%s ] %s", frames, enabled.load(), seconds > 0 ? double(frames) / seconds : 0.0, cpu_total, cpu + 1, gpu);
     }
 }
 
@@ -4086,7 +4342,6 @@ void on_present(api::effect_runtime* runtime) {
         present_count.load(std::memory_order_relaxed));
     pixel_probe_resolve(queue, present_count.load(std::memory_order_relaxed));
     pixel_probe_flush(present_count.load(std::memory_order_relaxed));
-    painting_readbacks(false);
     // Only these two (changeable in the panel): other add-ons use Ctrl+Shift+F-keys too (GSX opens its menu with
     // Ctrl+Shift+F12), so the capture and the debug tools are buttons in the Bug reports section instead. Each fires with
     // exactly its modifiers, and not while the panel records a new hotkey.
@@ -4170,6 +4425,9 @@ void on_present(api::effect_runtime* runtime) {
     }
     if (stats.composites) found = nullptr;
     problem = found;
+    static int checks = 0;
+    if (++checks == 3) log_environment();
+    if (checks % 6 == 0) log_skips();
     // Stats only when something changed, to keep the log small.
     static std::array<uint64_t, 6> last{};
     const std::array<uint64_t, 6> current{stats.replays.load(), stats.composites.load(), stats.composite_skipped.load(), stats.unknown_texture.load(),
@@ -4292,14 +4550,17 @@ Status status() {
     s.problem = problem;
     s.log_path = (log_file_path.empty() ? addon_directory / L"glass-cockpit-dlss-fix.log" : log_file_path).wstring();
     { std::lock_guard lock(capture_mutex); s.capture = capture_message; }
+    s.performance = perf::test_text();
     return s;
 }
 void set_enabled(bool on) {
     if (on == enabled) return;
+    perf::user_switched();
     if (on) ++generation;
     enabled = on; save_settings(); log("setting overlay=%d", int(on));
 }
 void set_tint(bool on) { tint = on; log("setting tint=%d", int(on)); }
+void request_performance_test() { perf::request_test(); }
 void request_screen_probe() {
     ++screen_probe_run;
     screen_probe_until = present_count.load() + 600;
@@ -4413,9 +4674,11 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     // Offline test host: the stand-in display shader sits next to the fake FlightSimulator2024.exe.
     const auto fixture_directory = std::filesystem::path(executable).parent_path();
     std::error_code error;
-    const bool fixture = std::filesystem::exists(fixture_directory / L"fixture_ps.cso", error);
+    const bool fixture = fixture_host = std::filesystem::exists(fixture_directory / L"fixture_ps.cso", error);
     force_tracking = fixture && wcsstr(GetCommandLineW(), L"--track");
     software_gpu = fixture && wcsstr(GetCommandLineW(), L"--warp");
+    plain_passes = fixture && wcsstr(GetCommandLineW(), L"--plain");
+    perf_in_fixture = fixture && wcsstr(GetCommandLineW(), L"--performance");
     if (fixture) {
         auto hash_file = [](const std::filesystem::path& path) {
             std::ifstream file(path, std::ios::binary);
@@ -4476,6 +4739,14 @@ extern "C" __declspec(dllexport) void GlassFixStableEdges(int on) { stable_edges
 extern "C" __declspec(dllexport) void GlassFixCalmGlass(int on) { calm_glass = on ? 1 : 0; }
 extern "C" __declspec(dllexport) void GlassFixEdgeTrim(int hundredths) { edge_trim_percent = std::clamp(hundredths, 0, max_edge_trim); }
 extern "C" __declspec(dllexport) void GlassFixOcclusionCheck(int on) { occlusion_check = on ? 1 : 0; }
+extern "C" __declspec(dllexport) void GlassFixHoldPasses(int hold) { hold_passes = hold != 0; }
+// Offline test host: the performance test with short phases (ms), and its text.
+extern "C" __declspec(dllexport) const char* GlassFixPerformanceTest(int settle_ms, int measure_ms) {
+    static std::string text;
+    if (settle_ms) { glass::perf::set_test_times(unsigned(settle_ms), unsigned(measure_ms)); glass::request_performance_test(); }
+    text = glass::perf::test_text();
+    return text.c_str();
+}
 extern "C" __declspec(dllexport) void GlassFixScreenProbe() { glass::request_screen_probe(); }
 // Logs what the painted screens' copies read back hold (the GPU is done with them).
 extern "C" __declspec(dllexport) void GlassFixPaintingReadbacks() { painting_readbacks(true); }
