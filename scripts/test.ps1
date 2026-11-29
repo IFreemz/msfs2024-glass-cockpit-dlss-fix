@@ -79,7 +79,10 @@ $cases = @(
     @{ Args = @('--ngx-proxy', '--vr'); Name = 'Offline DLSS answered by OptiScaler VR test' }
     # Another mod (RenoDX's DLSS add-on) runs an extra DLSS pass at the same render size first: the fix goes on the sim's own.
     @{ Args = @('--extra-pass'); Name = 'Offline extra DLSS pass test' }
-    # DLSS Frame Generation: the sim runs the upscaler three times per frame into the same output; the fix must be on the last.
+    # The passes over the whole picture, not only over the tiles that hold screens (no indirect dispatch; as for a capture).
+    @{ Args = @('--whole-picture'); Name = 'Offline whole picture test' }
+    @{ Args = @('--vr', '--whole-picture'); Name = 'Offline VR whole picture test' }
+    # The upscaler run three times per frame into the same output (another mod's doing): the fix must be on the last.
     @{ Args = @('--fg-repeat'); Name = 'Offline frame generation repeat test' }
     # DLSS Frame Generation's own calls, as Streamline makes them: the upscaler's parameters, another handle and command list.
     @{ Args = @('--fg-calls'); Name = 'Offline frame generation calls test' }

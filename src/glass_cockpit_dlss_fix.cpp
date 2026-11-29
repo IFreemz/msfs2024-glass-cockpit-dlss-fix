@@ -318,7 +318,7 @@ constexpr UINT timed_part_count = UINT(std::size(timed_parts)), timed_stamps = 8
 std::atomic<double> last_gpu_ms{-1}; // the fix's GPU time per upscaler call, when last measured
 
 struct Stats {
-    std::atomic<uint64_t> repeated_calls{0}; // upscaler calls repeated for a frame already fixed (frame generation)
+    std::atomic<uint64_t> repeated_calls{0}; // upscaler calls repeated for a frame already fixed
     std::atomic<uint64_t> replays{0}, variant_pending{0}, unknown_texture{0}, unsupported_draw{0},
         composites{0}, composite_skipped{0}, evaluations{0}, fsr_dispatches{0}, display_draws{0}, display_pipelines{0},
         dlss_upscales{0}, // evaluations that upscale
@@ -1383,24 +1383,24 @@ struct Map {
     UINT history_w = 0, history_h = 0;
     std::array<uint32_t, 8> history_parity{}, history_frames{};
     std::array<uint64_t, 8> history_present{}; // present count + 1 of each view's last history write (0 = none)
-    // With DLSS Frame Generation the sim runs the upscaler several times per frame into the same output (three times at
-    // 3x), each run replacing the picture (and the fix with it). The first call's output after the fix is kept, and a
-    // repeated call for the same frame (same output, same camera jitter: a new frame always has another jitter) gets its
-    // fixed pixels copied back where that call's composite pass acted (see restore). Measuring and clearing again cost as
-    // much GPU time as the first call, each time (the sim's main thread waited for it: Fenix A320 with frame generation).
+    // The upscaler run again for the same frame into the same output (another mod's doing; made for what were taken for such
+    // runs with DLSS Frame Generation, and were its own calls: see frame_generation_by_parameters). The first call's output
+    // after the fix is kept, and a repeated call for the same frame (same output, same camera jitter: a new frame always has
+    // another jitter) gets its fixed pixels copied back where that call's composite pass acted (see restore). Measuring and
+    // clearing again cost as much GPU time as the first call, each time.
     // Under composite_mutex; flat (one view) only.
     const void* repeat_output = nullptr;
     float repeat_jitter_x = 0, repeat_jitter_y = 0;
     std::array<uint32_t, 24> repeat_constants{}; // the first call's root constants (the restore pass runs with them)
     ComPtr<ID3D12Resource> repeat_fixed;
     bool repeat_fixed_valid = false;
-    // Present count + 1 of the last repeated call: the copies for repeated calls are made only while they come (frame
-    // generation on), not on every frame.
+    // Present count + 1 of the last repeated call: the copies for repeated calls are made only while they come, not on
+    // every frame.
     uint64_t repeat_seen = 0;
 };
 
 // The compute passes, compiled on a thread of their own (see request_passes).
-constexpr size_t pass_count = 9;
+constexpr size_t pass_count = 12;
 struct Passes {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12RootSignature> root;
@@ -1443,6 +1443,11 @@ struct __declspec(uuid("2B8D0E51-7C1A-4F43-9A07-8E4C51D2F6A3")) DeviceState {
     std::shared_ptr<Passes> compiled; // under passes_mutex: the same while they compile, and afterwards
     ComPtr<ID3D12DescriptorHeap> heap, scratch;
     ComPtr<ID3D12Resource> sums, params, edge_bounds;
+    // The tiles that hold screens, and the indirect dispatches over them (see `work` in overlay.hlsl).
+    ComPtr<ID3D12Resource> work, work_arguments;
+    UINT64 work_bytes = 0;
+    std::vector<ComPtr<ID3D12Resource>> retired_work; // smaller ones the GPU may still use
+    ComPtr<ID3D12CommandSignature> dispatch_signature;
     ComPtr<ID3D12Resource> params_readback; // brightness match per screen, copied out now and then for the log
     // Diagnostics: per upscaler call, screen pixels in the map on the GPU (64-call ring after the edge bounds), copied out
     // now and then with what the CPU knew at each call.
@@ -2835,7 +2840,9 @@ const std::array<PassCode, pass_count> pass_code{{
     {"solve", cs_solve, sizeof(cs_solve), cs_solve_plain, sizeof(cs_solve_plain)}, {"composite", cs_composite, sizeof(cs_composite), nullptr, 0},
     {"clear", cs_clear, sizeof(cs_clear), nullptr, 0}, {"glass_filter", cs_glass_filter, sizeof(cs_glass_filter), nullptr, 0},
     {"restore", cs_restore, sizeof(cs_restore), nullptr, 0}, {"total", cs_total, sizeof(cs_total), cs_total_plain, sizeof(cs_total_plain)},
-    {"bounds", cs_bounds, sizeof(cs_bounds), nullptr, 0}}};
+    {"bounds", cs_bounds, sizeof(cs_bounds), nullptr, 0}, {"find", cs_find, sizeof(cs_find), nullptr, 0},
+    {"find_output", cs_find_output, sizeof(cs_find_output), nullptr, 0}, {"arguments", cs_arguments, sizeof(cs_arguments), nullptr, 0}}};
+bool whole_picture = false; // offline test: the passes over the whole picture, not only over the tiles that hold screens
 bool plain_passes = false; // offline test: as on a GPU without 64-bit integers or double precision
 std::atomic<bool> hold_passes{false}; // offline test: as while the passes compile
 bool compile_passes(Passes& p) noexcept try {
@@ -2846,17 +2853,20 @@ bool compile_passes(Passes& p) noexcept try {
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, uav_base, 0, uav_base + 10}, // t34: the upscaler's depth input
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 11, 0, uav_base + 11}, // u11: screen capture (what the brightness match reads)
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 12, 0, uav_base + 12}}; // u12: where painted readouts' content last changed, u13: the glass layer's spread
-    D3D12_ROOT_PARAMETER params[3]{};
+    D3D12_ROOT_PARAMETER params[5]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = {0, 0, 24};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable = {6, ranges};
     params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[2].Descriptor = {4, 0};
+    params[3].ParameterType = params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; // u14, u15: what there is to do (see `work` in overlay.hlsl)
+    params[3].Descriptor = {14, 0};
+    params[4].Descriptor = {15, 0};
     D3D12_STATIC_SAMPLER_DESC sampler{D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 8, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, 0, D3D12_FLOAT32_MAX, 0, 0,
         D3D12_SHADER_VISIBILITY_ALL};
-    D3D12_ROOT_SIGNATURE_DESC desc{3, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_ROOT_SIGNATURE_DESC desc{UINT(std::size(params)), params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> blob, error;
     HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error);
     if (SUCCEEDED(hr)) hr = p.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&p.root));
@@ -2915,6 +2925,14 @@ bool create_composite(DeviceState& d, const Passes& p) {
     D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, UINT64(sum_banks) * slot_count * 20 * 8, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     if (FAILED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&d.sums)))) return false;
+    buffer.Width = 256;
+    if (FAILED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&d.work_arguments)))) return false;
+    const D3D12_INDIRECT_ARGUMENT_DESC dispatch{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+    const D3D12_COMMAND_SIGNATURE_DESC signature{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &dispatch, 0};
+    if (const HRESULT hr = d.native->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&d.dispatch_signature)); FAILED(hr)) {
+        log("WARNING no indirect dispatch, hr=0x%lx: the passes run over the whole picture", hr);
+        d.dispatch_signature = nullptr;
+    }
     buffer.Width = slot_count * params_per_slot * 16;
     if (FAILED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&d.params)))) return false;
     buffer.Width = 2 * slot_count * bounds_cells * bounds_cells * 16 + 256 + 512 + 256; // two halves of learnt edges, call
@@ -3798,14 +3816,14 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         log(d.composite_ready ? "composite_init ok" : "ERROR composite_init failed (see the lines above) - overlay disabled");
         if (!d.composite_ready) return;
     }
-    // Frame generation: a repeated upscaler call for the same frame gets the first call's fixed pixels copied back (see
+    // A repeated upscaler call for the same frame gets the first call's fixed pixels copied back (see
     // Map::repeat_fixed). Its screens are the first call's, and so are the brightness match, the glass layer and the
     // learnt edges: nothing is measured or cleared again.
     const bool repeat = !fresh && map->layers == 1 && map->repeat_output == output &&
         map->repeat_jitter_x == u.jitter_x && map->repeat_jitter_y == u.jitter_y;
     if (repeat) {
         map->repeat_seen = present_count.load(std::memory_order_relaxed) + 1;
-        // Nothing kept for it (the first frame after frame generation was switched on): left alone. The map holds no
+        // Nothing kept for it (the first such call): left alone. The map holds no
         // screens any more, and measuring it again would only empty the tiles and turn the learnt edges.
         if (!map->repeat_fixed_valid) {
             LOG_ONCE("note repeated %s call for the same frame left alone: nothing kept for it yet (the next frame's are)", u.name);
@@ -3939,6 +3957,19 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     }
     d.native->CreateShaderResourceView(depth, &depth_view, at(uav_base + 10));
 
+    // Room for every tile and every output block.
+    if (const UINT64 bytes = 16 + 4 * (UINT64((render_w + 7) / 8) * ((render_h + 7) / 8) + UINT64((out_w + 7) / 8) * ((out_h + 7) / 8)); bytes > d.work_bytes) {
+        ComPtr<ID3D12Resource> made;
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        if (FAILED(d.native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&made)))) {
+            note(stats.composite_skipped, "no_memory"); return;
+        }
+        if (d.work) d.retired_work.push_back(d.work);
+        d.work = made;
+        d.work_bytes = bytes;
+    }
+
     struct { UINT map_w, map_h, out_w, out_h; float scale_x, scale_y, jitter_x, jitter_y, smoothing; UINT flags; float line_width; UINT layer; float glass; float edge_fade, edge_stretch, detail_clamp, angle_soften;
         UINT history_info, frame_index, bounds_reset, diag_index; float edge_trim; UINT inverted_slots, painted_slots; } constants{
         render_w, render_h, out_w, out_h, float(render_w) / out_w, float(render_h) / out_h,
@@ -3955,6 +3986,8 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     native->SetComputeRoot32BitConstants(0, 24, &constants, 0);
     native->SetComputeRootDescriptorTable(1, gpu);
     native->SetComputeRootUnorderedAccessView(2, d.sums->GetGPUVirtualAddress());
+    native->SetComputeRootUnorderedAccessView(3, d.work->GetGPUVirtualAddress());
+    native->SetComputeRootUnorderedAccessView(4, d.work_arguments->GetGPUVirtualAddress());
     // DLSS leaves its colour input compute-readable and the output as UAV; FSR reports the states it restores.
     const bool colour_moved = !(u.colour_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     const bool output_moved = u.output_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -4004,10 +4037,10 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
     if (timed) d.timed_kind[timed - 1] = uint8_t(repeat ? 1 : 0);
     const auto stamp = [&](UINT part) { if (timed) native->EndQuery(d.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (timed - 1) * timed_stamps + part); };
     stamp(0);
-    // Frame generation: a repeated upscaler call for the frame just fixed, with exactly what the first call's composite pass
+    // A repeated upscaler call for the frame just fixed, with exactly what the first call's composite pass
     // was given (the screen capture bit aside). Bit 22: the same frame again.
     if (repeat) {
-        if (stats.repeated_calls++ == 0) log("milestone repeated %s call for the same frame (frame generation): the first call's fixed pixels are copied back on it", u.name);
+        if (stats.repeated_calls++ == 0) log("milestone repeated %s call for the same frame: the first call's fixed pixels are copied back on it", u.name);
         std::memcpy(&constants, map->repeat_constants.data(), sizeof(constants));
         constants.flags = (constants.flags & ~65536u) | 1u << 22;
         native->SetComputeRoot32BitConstants(0, 24, &constants, 0);
@@ -4021,9 +4054,33 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         constants.flags |= 1;
         native->SetComputeRoot32BitConstants(0, 24, &constants, 0);
     }
+    // The passes run on the tiles that hold screens only: found first, by a pass over the whole picture that does nothing else.
+    // Not for a capture (it records every pixel), nor, for the output, with temporal anti-aliasing (it keeps where every output
+    // pixel was).
+    const bool listed = !repeat && map->layers <= 8 && !capturing && d.dispatch_signature && !whole_picture, listed_output = listed && !temporal;
+    const auto dispatch = [&](bool from_list, UINT64 arguments, UINT w, UINT h) {
+        if (from_list) native->ExecuteIndirect(d.dispatch_signature.Get(), 1, d.work_arguments.Get(), arguments, nullptr, 0);
+        else native->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    };
+    if (!repeat) { // also when they run over everything: it finds a swapped texture's brightness too
+        constants.flags |= (listed ? 1u << 24 : 0u) | (listed_output ? 1u << 25 : 0u);
+        native->SetComputeRoot32BitConstants(0, 24, &constants, 0);
+        native->SetPipelineState(d.passes[9].Get());
+        native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        uav_barrier(native);
+        if (listed_output) {
+            native->SetPipelineState(d.passes[10].Get());
+            native->Dispatch((out_w + 63) / 64, (out_h + 63) / 64, 1);
+            uav_barrier(native);
+        }
+        native->SetPipelineState(d.passes[11].Get());
+        native->Dispatch(1, 1, 1);
+        uav_barrier(native);
+        if (listed) transition(native, d.work_arguments.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    }
     if (!repeat) {
         native->SetPipelineState(d.passes[1].Get());
-        native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        dispatch(listed, 0, render_w, render_h);
         uav_barrier(native);
         native->SetPipelineState(d.passes[7].Get()); // the fit's sums added up
         native->Dispatch(slot_count * 20 / 64, 1, 1);
@@ -4034,7 +4091,7 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         uav_barrier(native); // the glass filter reads this frame's brightness match (painted readouts' light)
         stamp(2);
         native->SetPipelineState(d.passes[5].Get());
-        native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        dispatch(listed, 0, render_w, render_h);
         uav_barrier(native);
         stamp(3);
     } else for (UINT part = 1; part <= 3; ++part) stamp(part);
@@ -4051,10 +4108,10 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         }
     }
     native->SetPipelineState(d.passes[repeat ? 6 : 3].Get()); // copied back: where the composite pass could act (see restore)
-    native->Dispatch((out_w + 7) / 8, (out_h + 7) / 8, 1);
+    dispatch(listed_output, 16, out_w, out_h);
     if (fresh && map->layers == 1) {
         // What repeated calls of this frame get copied back: this call's output after the fix, kept only while repeated calls
-        // come (frame generation on), so without them there is no copy per frame.
+        // come, so without them there is no copy per frame.
         const bool expect = map->repeat_seen && present_count.load(std::memory_order_relaxed) + 1 - map->repeat_seen <= 240;
         map->repeat_fixed_valid = false;
         map->repeat_output = output;
@@ -4092,13 +4149,14 @@ void composite(ID3D12GraphicsCommandList* supplied, const Upscale& u) noexcept t
         transition(native, map->texture.Get(), map_resting, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         uav_barrier(native);
         native->SetPipelineState(d.passes[4].Get());
-        native->Dispatch((render_w + 7) / 8, (render_h + 7) / 8, 1);
+        dispatch(listed, 0, render_w, render_h);
         // Learnt edges to forget (see bounds_half in overlay.hlsl: a turn every 128 calls, or a slot's new texture): all of them
         // looked at, else the one group with the brightness references.
         const bool forget = constants.bounds_reset || (((constants.diag_index + 1) ^ constants.diag_index) & 128);
         native->SetPipelineState(d.passes[8].Get());
         native->Dispatch(forget ? slot_count * bounds_cells * bounds_cells / 64 : 1, 1, 1);
         transition(native, map->texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, map_resting);
+        if (listed) transition(native, d.work_arguments.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     uav_barrier(native);
     if (d.diag_readback && !repeat) {
@@ -5741,6 +5799,7 @@ bool start(void* self_module, void* reshade_module) noexcept try {
     force_tracking = fixture_host && wcsstr(GetCommandLineW(), L"--track");
     software_gpu = fixture_host && wcsstr(GetCommandLineW(), L"--warp");
     plain_passes = fixture_host && wcsstr(GetCommandLineW(), L"--plain");
+    whole_picture = fixture_host && wcsstr(GetCommandLineW(), L"--whole-picture");
     perf_in_fixture = fixture_host && wcsstr(GetCommandLineW(), L"--performance");
     if (fixture_host) {
         auto hash_file = [](const std::filesystem::path& path) {
