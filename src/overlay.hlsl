@@ -48,7 +48,7 @@ Texture2D<float4> displays[32] : register(t2);
 Texture2DArray<float> scene_depth : register(t34);
 RWTexture2D<float4> output : register(u0);  // DLSS output, R11G11B10_FLOAT
 RWTexture2D<uint> tiles : register(u1);     // per 8x8 map tile: display slot + 1 this frame (0 = none)
-RWStructuredBuffer<float4> params : register(u2); // per slot: [5s] = a.rgb, valid; [5s+1] = b.rgb, samples; [5s+2] = mean screen.rgb, fit quality; [5s+3] = detail quality, last good gain.rgb; [5s+4] = brightness reference, brightest, dimmest mesh, frames their brightness didn't explain the picture
+RWStructuredBuffer<float4> params : register(u2); // per slot: [5s] = a.rgb, valid; [5s+1] = b.rgb, samples; [5s+2] = mean screen.rgb, fit quality; [5s+3] = detail quality, last good gain.rgb (negative: known from fine detail only); [5s+4] = brightness reference, brightest, dimmest mesh, frames their brightness didn't explain the picture
 RWTexture2DArray<float4> map_rw : register(u3);
 RWByteAddressBuffer sums : register(u4);    // per slot 20 x uint64 fixed point
 RWTexture2D<float4> residual : register(u5); // per render pixel: scene - a * display, w = slot + 1 (0 = none), + 64 where
@@ -69,10 +69,15 @@ RWTexture2D<float4> fit_input : register(u11);
 // Painted readouts, per render pixel and view: where on its painting the pixel was (xy, jitter undone), the painting's
 // value there (z) and w = frames since that spot of the painting last changed (up to 255) + 256 * (slot + 1), unorm16.
 RWTexture2DArray<float4> painted_history : register(u12);
+// How far the glass layer varies around each render pixel this frame (see glass_filter and pack_spread; 0 = not known).
+RWTexture2D<uint> glass_spread : register(u13);
 SamplerState display_sampler : register(s0);
 
 static const uint slot_count = 32;
 static const uint terms = 20;
+// Each slot's sums are kept so many times, and every group adds to one of them: in one place, the GPU's atomics queued up
+// behind each other there, two thirds of the fit pass with one screen filling much of the view. See total.
+static const uint sum_banks = 32;
 static const uint params_per_slot = 5; // float4s per slot in params
 static const float fixed_scale = 16777216.0;
 static const uint bounds_cells = 64;
@@ -206,7 +211,7 @@ uint map_slot(float4 m)
 [numthreads(64, 1, 1)]
 void zero(uint3 id : SV_DispatchThreadID)
 {
-    for (uint i = id.x; i < slot_count * terms; i += 64) sums.Store<uint64_t>(i * 8, 0);
+    for (uint i = id.x; i < sum_banks * slot_count * terms; i += 64) sums.Store<uint64_t>(i * 8, 0);
     for (uint j = id.x; j < slot_count * params_per_slot; j += 64) params[j] = 0;
     for (uint c = id.x; c < 2 * slot_count * bounds_cells * bounds_cells; c += 64) edge_bounds.Store4(c * 16, uint4(0xffffffff, 0xffffffff, 0, 0));
 }
@@ -227,9 +232,9 @@ bool cell_bounds(uint slot, int2 cell, out float4 b)
 groupshared uint tile_slot;
 
 // detail: pooled products of neighbour differences (screen x, scene y): xx, yy, xy (fine detail only, see solve).
-void accumulate(uint slot, float3 x, float3 y, float3 detail)
+void accumulate(uint slot, uint2 group, float3 x, float3 y, float3 detail)
 {
-    uint base = slot * terms * 8;
+    uint base = ((group.x + group.y * 5) % sum_banks * slot_count + slot) * terms * 8;
     uint count = WaveActiveCountBits(true);
     float3 sx = WaveActiveSum(x), sy = WaveActiveSum(y), sxx = WaveActiveSum(x * x), sxy = WaveActiveSum(x * y), syy = WaveActiveSum(y * y);
     float3 sd = WaveActiveSum(float3(detail.x, detail.y, max(detail.z, 0))), sd_negative = WaveActiveSum(max(-detail.z, 0));
@@ -434,7 +439,7 @@ void fit(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : 
             uint first = WaveReadLaneFirst(slot);
             if (slot == first)
             {
-                accumulate(slot, x, y, detail);
+                accumulate(slot, group.xy, x, y, detail);
                 // The slot's brightest mesh this frame: the next frame's brightness reference.
                 float level = map_level(m);
                 float brightest = WaveActiveMax(level >= brightness_floor && isfinite(level) ? level : 0);
@@ -523,6 +528,14 @@ bool glass_around(float2 location, uint painted_tag, float3 light, out float3 gl
     return smooth_weight > 1e-3;
 }
 
+// The glass layer's spread in one value: per channel 10 bits of its logarithm, 1/512 to 65536 (steps of 1.6 %).
+uint pack_spread(float3 spread)
+{
+    uint3 v = uint3(saturate((log2(spread) + 9) / 25) * 1022 + 1.5);
+    return v.x | v.y << 10 | v.z << 20;
+}
+float3 unpack_spread(uint v) { return exp2((float3(v & 1023, v >> 10 & 1023, v >> 20 & 1023) - 1) * (25.0 / 1022) - 9); }
+
 // Steady glass: this frame's glass layer around each render pixel, blended into its average over the last few frames
 // (a fifth per frame). The average may differ from this frame's by the local spread plus a
 // quarter of the glass itself (the frame-to-frame wobble of the sim's glare); beyond that, the light really changed (or
@@ -556,15 +569,74 @@ void update_painted_history(uint2 p, uint3 h)
     if ((packed >> 8) == own) age = abs(painted_value(slot, old.xy, gx, gy) - old.z) > 0.02 ? 0 : min((packed & 255) + 1, 255);
     painted_history[h] = float4(here, painted_value(slot, here, gx, gy), float(age + 256 * own) / 65535);
 }
-[numthreads(8, 8, 1)]
-void glass_filter(uint3 id : SV_DispatchThreadID)
+// The same average as glass_around takes it, for the 8x8 render pixels of a group at once: the 15x15 pixels they take in
+// are read once, summed over 8 in each row, and the sums over 8 rows (the Gaussian weight is a product of one for each).
+groupshared uint2 near_residual[15][15];                      // the remainder and its tag as stored (half precision)
+groupshared float4 row_smooth[15][8], row_outline[15][8];     // colour and weight
+groupshared float3 row_smooth_m2[15][8], row_outline_m2[15][8];
+static const float row_weight[8] = { 0.210747736, 0.500553135, 0.841128883, 1, 0.841128883, 0.500553135, 0.210747736, 0.062777027 }; // exp(-t * t / (2 * 1.7 * 1.7)), t = -3..4
+
+bool glass_summed(uint2 at, out float3 glass, out float3 spread)
 {
+    float4 smooth_sum = 0, outline_sum = 0;
+    float3 m2 = 0, outline_m2 = 0;
+    [unroll] for (uint i = 0; i < 8; ++i)
+    {
+        const float w = row_weight[i];
+        smooth_sum += w * row_smooth[at.y + i][at.x]; m2 += w * row_smooth_m2[at.y + i][at.x];
+        outline_sum += w * row_outline[at.y + i][at.x]; outline_m2 += w * row_outline_m2[at.y + i][at.x];
+    }
+    if (smooth_sum.w < 0.5 && outline_sum.w > 0)
+    {
+        const float extra = outline_sum.w * saturate(1 - 2 * smooth_sum.w), share = extra / outline_sum.w;
+        smooth_sum += float4(outline_sum.rgb * share, extra); m2 += outline_m2 * share;
+    }
+    glass = smooth_sum.rgb / max(smooth_sum.w, 1e-6);
+    spread = sqrt(max(m2 / max(smooth_sum.w, 1e-6) - glass * glass, 0)) + 0.002;
+    return smooth_sum.w > 1e-3;
+}
+
+[numthreads(8, 8, 1)]
+void glass_filter(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex)
+{
+    const bool screen = tiles[group.xy] != 0;
+    const int2 corner = int2(group.xy * 8) - 3;
+    if (screen)
+        for (uint n = index; n < 225; n += 64)
+        {
+            const uint2 at = uint2(n % 15, n / 15);
+            const int2 q = corner + int2(at);
+            const float4 v = all(q >= 0) && all(q < int2(map_size)) ? residual[q] : 0;
+            const uint4 halves = f32tof16(v);
+            near_residual[at.y][at.x] = halves.xz | halves.yw << 16;
+        }
+    GroupMemoryBarrierWithGroupSync();
+    if (screen)
+        for (uint n = index; n < 120; n += 64)
+        {
+            const uint row = n / 8, column = n % 8;
+            float4 smooth_sum = 0, outline_sum = 0;
+            float3 smooth_m2 = 0, outline_m2 = 0;
+            [unroll] for (uint i = 0; i < 8; ++i)
+            {
+                const uint2 packed = near_residual[row][column + i];
+                const uint tag = uint(f16tof32(packed.y >> 16) + 0.5);
+                if ((tag & 63) == 0 || (tag & 128)) continue;
+                const float3 v = float3(f16tof32(packed.x), f16tof32(packed.x >> 16), f16tof32(packed.y));
+                const float w = row_weight[i];
+                if (tag & 64) { outline_sum += w * float4(v, 1); outline_m2 += w * v * v; }
+                else { smooth_sum += w * float4(v, 1); smooth_m2 += w * v * v; }
+            }
+            row_smooth[row][column] = smooth_sum; row_smooth_m2[row][column] = smooth_m2;
+            row_outline[row][column] = outline_sum; row_outline_m2[row][column] = outline_m2;
+        }
+    GroupMemoryBarrierWithGroupSync();
     if (any(id.xy >= map_size)) return;
     uint3 h = uint3(id.xy, layer);
     update_painted_history(id.xy, h);
     float3 now, spread;
     float outline_share;
-    if (uint(residual[id.xy].w + 0.5) & 128) return; // the slot just took another texture: the average stays
+    if (uint(residual[id.xy].w + 0.5) & 128) { glass_spread[id.xy] = 0; return; } // the slot just took another texture: the average stays
     // A painted readout's: its glass less the part its light explains here, as the composite draws it (see painted_light).
     uint own = uint(residual[id.xy].w + 0.5) & 63, painted_tag = 0;
     float3 light = 1;
@@ -574,7 +646,8 @@ void glass_filter(uint3 id : SV_DispatchThreadID)
         light = painted_light(own - 1, int2(id.xy), float2(id.xy), around);
         painted_tag = around ? own : 0;
     }
-    if (own == 0 || !glass_around(float2(id.xy), painted_tag, light, now, spread, outline_share)) { glass_history[h] = 0; return; }
+    if (own == 0 || !(painted_tag ? glass_around(float2(id.xy), painted_tag, light, now, spread, outline_share) : glass_summed(id.xy % 8, now, spread))) { glass_history[h] = 0; glass_spread[id.xy] = 0; return; }
+    glass_spread[id.xy] = own != 0 && ((painted_slots >> (own - 1)) & 1) ? 0 : pack_spread(spread); // a painted readout's depends on its light at the pixel drawn
     // The view moved (the pixel shows another spot of its screen than last frame, by more than a quarter of a render
     // pixel): start over, the average belongs elsewhere now.
     float4 m = load_map(int2(id.xy)), r = load_map(int2(id.xy) + int2(1, 0)), d = load_map(int2(id.xy) + int2(0, 1));
@@ -591,6 +664,16 @@ void glass_filter(uint3 id : SV_DispatchThreadID)
     float3 value = old.w > 0 && same_spot && !(flags & 8192) ? lerp(clamp(old.rgb, now - range, now + range), now, glass_blend) : now;
     glass_history[h] = float4(value, 1);
     glass_history_uv[h] = here;
+}
+
+// The banks of sums added up into the first one, for the solve pass, and the others emptied (slot_count * terms threads).
+[numthreads(64, 1, 1)]
+void total(uint3 id : SV_DispatchThreadID)
+{
+    uint64_t sum = 0;
+    [unroll] for (uint i = 0; i < sum_banks; ++i) sum += sums.Load<uint64_t>((i * slot_count * terms + id.x) * 8);
+    sums.Store<uint64_t>(id.x * 8, sum);
+    [unroll] for (uint j = 1; j < sum_banks; ++j) sums.Store<uint64_t>((j * slot_count * terms + id.x) * 8, 0);
 }
 
 [numthreads(slot_count, 1, 1)]
@@ -750,10 +833,19 @@ void solve(uint3 id : SV_DispatchThreadID)
     // rarely scores more. A screen that never matched well still needs the whole picture to match (the iFly EFB scores under
     // 0.1). From 0.35 down the fit gives way to the held gain gradually: the A2A Legacy's radios sit right at 0.25, and a hard
     // limit there switched between the two gains every few frames, which showed as flicker.
+    // A screen that never matched well, as light on its glass hides most of its contrast, but whose fine detail is clearly the
+    // sim's (detail quality over 0.8 while it was drawn; the Fenix A320's upper ECAM, mostly black with thin text: 0.2 to 0.25
+    // of the picture explained while it's large in the view, detail 0.93 to 0.95): zoomed out, its text gets thin and the score
+    // falls under 0.1, but the detail score stays at 0.5 to 0.85. Held like the others with its gain from before, kept as
+    // negative values, from 0.2 down only and as long as the detail still is the sim's. Only where the screen's meshes
+    // have one brightness: with several the score means less.
     float3 good_gain = previous_a.w != 0 ? previous_detail.yzw : 0;
-    bool matched_before = any(good_gain > 0);
-    bool holding = !painted_slot && (previous_a.w > 0 || (previous_a.w < 0 && q > 0.15)) && q < 0.35 && matched_before;
-    bool hold = holding && q <= 0.25;
+    bool by_detail = any(good_gain < 0);
+    good_gain = abs(good_gain);
+    bool matched_before = any(good_gain > 0) && !by_detail;
+    float hold_from = by_detail ? 0.2 : 0.35, hold_full = by_detail ? 0.15 : 0.25;
+    bool holding = !painted_slot && (previous_a.w > 0 || (previous_a.w < 0 && (q > 0.15 || (by_detail && dq > 0.5)))) && q < hold_from && (matched_before || by_detail);
+    bool hold = holding && q <= hold_full;
     // The gain held follows the match slowly, in steps too small for one bad frame to matter: a knob can dim a screen without
     // changing its texture or its mesh's brightness (A2A Legacy radios), and a gain frozen from another knob position showed
     // the digits brighter at the lowest setting than at the highest. About a second to double or halve.
@@ -768,7 +860,7 @@ void solve(uint3 id : SV_DispatchThreadID)
         [unroll] for (uint c = 0; c < 3; ++c)
         {
             float held_gain = mx[c] > 1e-5 ? min(good_gain[c], max(float(my[c] / mx[c]), 0)) : good_gain[c];
-            a[c] = lerp(a[c], held_gain, saturate((0.35 - q) / 0.1));
+            a[c] = lerp(a[c], held_gain, saturate((hold_from - q) / (hold_from - hold_full)));
             b[c] = float(my[c] - a[c] * mx[c]);
         }
     double held_variance = 0;
@@ -781,13 +873,16 @@ void solve(uint3 id : SV_DispatchThreadID)
     // content (see painted_hold), and even in strong sun far better than the upscaler's trail of the old content, they match
     // from 0.05 until below 0.02: a painting that explains nothing of the sim's picture is left to the upscaler.
     bool matches = painted_slot ? q > (previous_a.w > 0 ? 0.02 : 0.05)
-        : previous_a.w < 0 ? q > (matched_before ? 0.15 : 0.2) : q > 0.15 || (hold && (q > 0.08 || held_variance < 0.1 * pooled_scene_variance));
+        : previous_a.w < 0 ? q > (matched_before ? 0.15 : 0.2) || (by_detail && hold && dq > 0.5)
+        : q > 0.15 || (hold && (by_detail ? dq > 0.25 : q > 0.08 || held_variance < 0.1 * pooled_scene_variance));
     float low_calls = matches || previous_a.w <= 1 ? (matches ? 0 : 1) : previous_a.w;
     bool keep = matches || (hold && low_calls < 120);
     float3 gain = lerp(previous_a.rgb, a, w);
     // The gain to hold: from a strong match only (a brief 0.3 on a dark panel is mostly glow). The sim's gain is about the
     // same in all channels, so one the texture barely has (no blue in amber digits: that fit is noise) takes the others'.
-    if (keep && q > 0.5 && quality > 0.5)
+    const bool strong = q > 0.5 && quality > 0.5;
+    const bool detail_match = !strong && one_level && !painted_slot && !matched_before && q > 0.2 && quality > 0.2 && dq > 0.8 && detail_quality > 0.8;
+    if (keep && (strong || detail_match))
     {
         double strongest = max(variance[0], max(variance[1], variance[2]));
         float strong_gain = 0, strong_channels = 0;
@@ -795,12 +890,13 @@ void solve(uint3 id : SV_DispatchThreadID)
             if (variance[c] > 0.05 * strongest) { strong_gain += gain[c]; strong_channels += 1; }
         strong_gain /= max(strong_channels, 1);
         [unroll] for (uint c = 0; c < 3; ++c) good_gain[c] = variance[c] > 0.05 * strongest ? gain[c] : strong_gain;
+        by_detail = !strong;
     }
     // w: valid (1, or above: calls with a low match so far), rejected (-1)
     params[slot * params_per_slot] = float4(gain, keep ? 1 + (matches ? 0 : low_calls) : -1);
     params[slot * params_per_slot + 1] = float4(lerp(previous_b.rgb, b, w), float(n));
     params[slot * params_per_slot + 2] = float4(float3(mx[0], mx[1], mx[2]), q);
-    params[slot * params_per_slot + 3] = float4(dq, good_gain);
+    params[slot * params_per_slot + 3] = float4(dq, by_detail ? -good_gain : good_gain);
 }
 
 bool tap(int2 p, out float4 value)
@@ -1003,7 +1099,7 @@ void composite(uint3 id : SV_DispatchThreadID)
     int2 cell = int2(floor(location));
     if (any(cell < 0) || any(cell + 1 >= int2(map_size))) return;
     uint2 tile_size = (map_size + 7) / 8;
-    if (!tiles[uint2(cell) / 8] && !tiles[min(uint2(cell + 1) / 8, tile_size - 1)]) return;
+    if (!(tiles[uint2(cell) / 8] | tiles[min(uint2(cell + 1) / 8, tile_size - 1)])) return; // both read at once: most pixels of most views end here
     float4 a, b, c, d;
     bool covered = tap(cell, a) & tap(cell + int2(1, 0), b) & tap(cell + int2(0, 1), c) & tap(cell + int2(1, 1), d);
     // Next to something in front of the screen, the upscaler's picture: the learnt edges and the edge stretcher would
@@ -1021,6 +1117,7 @@ void composite(uint3 id : SV_DispatchThreadID)
     float coverage = 1; // stable screen edges: share of this pixel on the screen
     bool inside = covered && map_slot(a) == map_slot(b) && map_slot(a) == map_slot(c) && map_slot(a) == map_slot(d);
     bool edge_pixel = false;
+    if (inside && params[map_slot(a) * params_per_slot].w <= 0) return; // left to the upscaler: none of the work below
     if (!inside && (flags & 256))
     {
         // A pixel at a screen's edge: continue the texture coordinates of the nearest render pixel on the screen and
@@ -1331,7 +1428,26 @@ void composite(uint3 id : SV_DispatchThreadID)
     float smooth_weight = 0, count = 0, outline_weight = 0;
     float3 outline_sum = 0, outline_m2 = 0;
     int2 centre = int2(floor(location));
-    [loop] for (int j = 0; j < 64; ++j)
+    // Steady glass (debug bit 13 off): the centre from the averaged glass layer of the 4 render pixels around; and how far
+    // the layer varies, from what the glass filter found at them.
+    float3 steady = 0, spread_around = 0;
+    float steady_weight = 0, spread_weight = 0;
+    if (!(flags & 8192)) // a painted readout's too: the glass filter takes its light's part out as below
+        [unroll] for (uint k = 0; k < 4; ++k)
+        {
+            int2 q = cell + int2(k & 1, k >> 1);
+            float w = ((k & 1) ? f.x : 1 - f.x) * ((k >> 1) ? f.y : 1 - f.y);
+            float4 v = glass_history[uint3(q, layer)];
+            if (v.w <= 0 || w <= 0) continue;
+            steady += w * v.rgb; steady_weight += w;
+            uint packed_spread = glass_spread[q];
+            if (packed_spread) { spread_around += w * unpack_spread(packed_spread); spread_weight += w; }
+        }
+    // Known at all of them (not next to a readout, nor where a screen just took another texture): the 64 render pixels
+    // around need not be read again. They were the larger part of this pass.
+    const bool spread_known = !painted && !(flags & 4096) && spread_weight > 0.05 && spread_weight > 0.999 * steady_weight;
+    if (spread_known) { smooth_weight = 1; count = 1; }
+    else [loop] for (int j = 0; j < 64; ++j)
     {
         int2 q = centre + int2(j % 8 - 3, j / 8 - 3);
         if (any(q < 0) || any(q >= int2(map_size))) continue;
@@ -1363,17 +1479,6 @@ void composite(uint3 id : SV_DispatchThreadID)
             if (all(isfinite(y))) { scene_low = min(scene_low, y); scene_high = max(scene_high, y); }
         }
     float3 glass = offset.rgb;
-    // Steady glass (debug bit 13 off): the centre from the averaged glass layer of the 4 render pixels around.
-    float3 steady = 0;
-    float steady_weight = 0;
-    if (!(flags & 8192)) // a painted readout's too: the glass filter takes its light's part out as above
-        [unroll] for (uint k = 0; k < 4; ++k)
-        {
-            int2 q = cell + int2(k & 1, k >> 1);
-            float w = ((k & 1) ? f.x : 1 - f.x) * ((k >> 1) ? f.y : 1 - f.y);
-            float4 v = glass_history[uint3(q, layer)];
-            if (v.w > 0 && w > 0) { steady += w * v.rgb; steady_weight += w; }
-        }
     // Hardly any pixels away from outlines around (text in a small box): use the outline pixels too, rather than
     // a value from one or two pixels that changes every frame.
     if (smooth_weight < 0.5 && outline_weight > 0)
@@ -1384,7 +1489,7 @@ void composite(uint3 id : SV_DispatchThreadID)
     if (smooth_weight > 1e-3)
     {
         glass = smooth / smooth_weight;
-        float3 spread_now = sqrt(max(m2 / smooth_weight - glass * glass, 0)) + 0.002;
+        float3 spread_now = spread_known ? spread_around / spread_weight : sqrt(max(m2 / smooth_weight - glass * glass, 0)) + 0.002;
         if (steady_weight > 0.05) glass = steady / steady_weight;
         if (flags & 4)
         {
@@ -1465,6 +1570,6 @@ void restore(uint3 id : SV_DispatchThreadID)
     int2 cell = int2(floor(location));
     if (any(cell < 0) || any(cell + 1 >= int2(map_size))) return;
     uint2 tile_size = (map_size + 7) / 8;
-    if (!tiles[uint2(cell) / 8] && !tiles[min(uint2(cell + 1) / 8, tile_size - 1)]) return;
+    if (!(tiles[uint2(cell) / 8] | tiles[min(uint2(cell + 1) / 8, tile_size - 1)])) return; // both read at once: most pixels of most views end here
     output[id.xy] = scene.Load(int3(id.xy, 0));
 }

@@ -26,6 +26,14 @@ try {
     # Screen textures identified by descriptor tracking only (how AMD/Intel GPUs run).
     & .\FlightSimulator2024.exe --track
     if ($LASTEXITCODE) { throw "Offline descriptor tracking test failed ($LASTEXITCODE)" }
+    # A mostly black screen with thin text behind strong glare, large in the view and then small (Fenix A320 upper ECAM).
+    & .\FlightSimulator2024.exe --zoom-out
+    if ($LASTEXITCODE) { throw "Offline zoomed out test failed ($LASTEXITCODE)" }
+    # A long session: heaps and screen textures made and destroyed by the thousand while other threads copy descriptors.
+    & .\FlightSimulator2024.exe --churn
+    if ($LASTEXITCODE) { throw "Offline long session test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --churn --track
+    if ($LASTEXITCODE) { throw "Offline long session descriptor tracking test failed ($LASTEXITCODE)" }
     # 64-byte descriptors (Intel's newer GPUs; here Windows' software GPU), found by their bytes and by tracking.
     & .\FlightSimulator2024.exe --warp
     if ($LASTEXITCODE) { throw "Offline 64-byte descriptor test failed ($LASTEXITCODE)" }

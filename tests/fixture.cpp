@@ -15,10 +15,13 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <wincodec.h>
+#include <Psapi.h>
 #include "../src/ngx_interface.hpp"
 #include "../src/ffx_interface.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -196,7 +199,16 @@ static uint32_t encode_r11g11b10(std::array<float, 3> c) { return encode_float(c
 static std::array<float, 3> r11g11b10(uint32_t v) { return {f11(v & 0x7ff, 6), f11((v >> 11) & 0x7ff, 6), f11(v >> 22, 5)}; }
 
 // PFD-like content: black background, thin white/green/magenta lines and blocky "glyphs".
+static bool sparse_pattern = false; // --zoom-out: black but for thin strokes, like the Fenix A320's upper ECAM
 static std::array<uint8_t, 4> pattern(UINT x, UINT y) {
+    if (sparse_pattern) {
+        const UINT cx = x / 24, cy = y / 32, gx = x % 24, gy = y % 32;
+        const bool text = (cx * 5 + cy * 3) % 7 < 3 && cy % 3 != 2;
+        if (!text) return {0, 0, 0, 255};
+        const bool stroke = (gy >= 6 && gy < 24 && (gx >= 5 && gx < 8)) || (gx >= 5 && gx < 18 && ((cx + cy) % 2 ? gy >= 6 && gy < 9 : gy >= 14 && gy < 17)) || ((cx * cy) % 3 == 1 && gx >= 15 && gx < 18 && gy >= 6 && gy < 24);
+        if (!stroke) return {0, 0, 0, 255};
+        return cy % 5 == 0 ? std::array<uint8_t, 4>{0, 255, 0, 255} : cy % 5 == 3 ? std::array<uint8_t, 4>{255, 160, 0, 255} : std::array<uint8_t, 4>{255, 255, 255, 255};
+    }
     if (y % 48 < 3) return {255, 255, 255, 255};
     if (x % 96 < 2) return {0, 255, 0, 255};
     if ((x / 12 + y / 16) % 7 == 0 && (y % 48) > 10 && (y % 48) < 30) return {255, 0, 255, 255};
@@ -243,12 +255,12 @@ int main(int argc, char** argv) {
     try {
         const auto here = std::filesystem::path(argv[0]).parent_path();
         require(LoadLibraryW((here / L"_nvngx.dll").c_str()) != nullptr, "fake _nvngx.dll missing");
-        bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, optiscaler_fsr = false,
+        bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, churn = false, zoom_out = false, optiscaler_fsr = false,
             ngx_proxy = false, extra_pass = false, motion = false, fg_repeat = false, painted = false, depthless = false, rov = false, gauge_source = false, alpha_only = false, recreate = false, strong_sun = false, mild_sun = false, amber = false, gated = false, occluder_test = false;
         for (int i = 1; i < argc; ++i) {
             fsr |= !std::strcmp(argv[i], "--fsr"); vr |= !std::strcmp(argv[i], "--vr"); screen_t0 |= !std::strcmp(argv[i], "--screen-t0");
             reload |= !std::strcmp(argv[i], "--reload"); warp |= !std::strcmp(argv[i], "--warp"); track |= !std::strcmp(argv[i], "--track"); hotpatch |= !std::strcmp(argv[i], "--hotpatch"); bench |= !std::strcmp(argv[i], "--bench");
-            nested |= !std::strcmp(argv[i], "--nested");
+            nested |= !std::strcmp(argv[i], "--nested"); churn |= !std::strcmp(argv[i], "--churn"); zoom_out |= !std::strcmp(argv[i], "--zoom-out");
             extra_pass |= !std::strcmp(argv[i], "--extra-pass");
             fg_repeat |= !std::strcmp(argv[i], "--fg-repeat");
             optiscaler_fsr |= !std::strcmp(argv[i], "--optiscaler-fsr");
@@ -552,11 +564,12 @@ int main(int argc, char** argv) {
         auto ib = buffer(device.Get(), sizeof(indices), D3D12_HEAP_TYPE_UPLOAD); upload(ib.Get(), indices, sizeof(indices));
         const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(vertices), sizeof(Vertex)};
         const D3D12_INDEX_BUFFER_VIEW ibv{ib->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT};
+        sparse_pattern = zoom_out;
         std::array<ComPtr<ID3D12Resource>, 2> globals, worlds, objects;
         ComPtr<ID3D12Resource> objects_dim, objects_off; // per-instance brightness 0.35 (dim modes), 0 (power-on mode)
         ComPtr<ID3D12Resource> objects_faint, material_faint; // mixed modes: brightness 0.02 with a 50x gain, so it shows as bright as 1
         for (int k = 0; k < 2; ++k) {
-            auto c = constants(k ? 0.25f : 0.0f);
+            auto c = zoom_out ? constants(0, k ? 0.28f : 1.25f) : constants(k ? 0.25f : 0.0f);
             c.object[0] = {1, 1, 1, 1}; // instance 0's brightness (the display shader multiplies its output by row 0's rgb)
             globals[k] = buffer(device.Get(), sizeof(c.global), D3D12_HEAP_TYPE_UPLOAD); upload(globals[k].Get(), c.global.data(), sizeof(c.global));
             worlds[k] = buffer(device.Get(), sizeof(c.world), D3D12_HEAP_TYPE_UPLOAD); upload(worlds[k].Get(), c.world.data(), sizeof(c.world));
@@ -820,6 +833,89 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (churn) {
+            // A long session: heaps and screen-like textures come and go (with --track a destroyed heap's mirror must go
+            // too, while other threads copy descriptors), then the frames run as always. Prints what it cost.
+            const auto working_set = [] {
+                PROCESS_MEMORY_COUNTERS_EX m{};
+                m.cb = sizeof(m);
+                K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof(m));
+                return double(m.PrivateUsage) / (1 << 20);
+            };
+            const auto since = [](LARGE_INTEGER begin) {
+                LARGE_INTEGER now, frequency;
+                QueryPerformanceCounter(&now); QueryPerformanceFrequency(&frequency);
+                return double(now.QuadPart - begin.QuadPart) * 1000 / double(frequency.QuadPart);
+            };
+            ComPtr<ID3D12DescriptorHeap> lasting_cpu, lasting_gpu;
+            D3D12_DESCRIPTOR_HEAP_DESC cd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1024, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+            check(device->CreateDescriptorHeap(&cd, IID_PPV_ARGS(&lasting_cpu)));
+            cd.NumDescriptors = 65536; cd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            check(device->CreateDescriptorHeap(&cd, IID_PPV_ARGS(&lasting_gpu)));
+            const auto from0 = lasting_cpu->GetCPUDescriptorHandleForHeapStart(), to0 = lasting_gpu->GetCPUDescriptorHandleForHeapStart();
+            for (UINT i = 0; i < 1024; ++i) { auto at = from0; at.ptr += SIZE_T(i) * inc; device->CreateShaderResourceView(display.Get(), nullptr, at); }
+            std::atomic<bool> stop{false};
+            std::atomic<uint64_t> copies{0};
+            std::vector<std::thread> workers;
+            for (UINT t = 0; t < 4; ++t)
+                workers.emplace_back([&, t] {
+                    for (UINT i = 0; !stop; ++i) {
+                        auto from = from0; from.ptr += SIZE_T((i * 7 + t) % 1024) * inc;
+                        auto to = to0; to.ptr += SIZE_T(t * 16384 + i % 16384) * inc;
+                        device->CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        copies.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            const double before = working_set();
+            // Heaps of all sizes, 64 alive at a time, each used as a copy's source and destination.
+            uint32_t random = 12345;
+            const auto next = [&] { random = random * 1664525u + 1013904223u; return random >> 8; };
+            std::vector<ComPtr<ID3D12DescriptorHeap>> alive(64);
+            LARGE_INTEGER begin;
+            double first = 0, last = 0;
+            constexpr int heap_rounds = 20000, part = 2000;
+            QueryPerformanceCounter(&begin);
+            for (int i = 0; i < heap_rounds; ++i) {
+                auto& heap = alive[next() % alive.size()];
+                heap.Reset();
+                D3D12_DESCRIPTOR_HEAP_DESC one{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1 + next() % 2048, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+                check(device->CreateDescriptorHeap(&one, IID_PPV_ARGS(&heap)));
+                const auto at = heap->GetCPUDescriptorHandleForHeapStart();
+                device->CopyDescriptorsSimple(1, at, from0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, to0, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                if ((i + 1) % part == 0) { last = since(begin); if (!first) first = last; QueryPerformanceCounter(&begin); }
+            }
+            std::printf("churn: heaps made and destroyed: first %d in %.1f ms, last %d in %.1f ms, memory %.0f -> %.0f MB\n", part, first, part, last, before, working_set());
+            const double middle = working_set();
+            // Screen-like textures: 2000 that stay, then 6000 made, viewed and destroyed.
+            ComPtr<ID3D12DescriptorHeap> views_heap;
+            D3D12_DESCRIPTOR_HEAP_DESC vd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+            check(device->CreateDescriptorHeap(&vd, IID_PPV_ARGS(&views_heap)));
+            const auto view_at = views_heap->GetCPUDescriptorHandleForHeapStart();
+            std::vector<ComPtr<ID3D12Resource>> staying;
+            const auto screen_like = [&] {
+                auto t = texture(device.Get(), 64, 64, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                device->CreateShaderResourceView(t.Get(), nullptr, view_at);
+                return t;
+            };
+            for (int i = 0; i < 2000; ++i) staying.push_back(screen_like());
+            QueryPerformanceCounter(&begin);
+            for (int i = 0; i < 6000; ++i) screen_like().Reset();
+            std::printf("churn: 6000 screen textures made, viewed and destroyed in %.1f ms, memory %.0f -> %.0f MB\n", since(begin), middle, working_set());
+            staying.clear();
+            if (track) { // destroyed heaps' mirrors are freed ten seconds later, when the next heap is made or destroyed
+                alive.clear();
+                std::this_thread::sleep_for(std::chrono::seconds(11));
+                alive.resize(1);
+                check(device->CreateDescriptorHeap(&vd, IID_PPV_ARGS(&alive[0])));
+                std::printf("churn: all heaps destroyed, 11 s later: memory %.0f MB\n", working_set());
+            }
+            stop = true;
+            for (auto& w : workers) w.join();
+            std::printf("churn: %llu descriptor copies on four threads meanwhile\n", static_cast<unsigned long long>(copies.load()));
+            std::fflush(stdout);
+        }
+
         // Targets.
         D3D12_CLEAR_VALUE black{DXGI_FORMAT_R11G11B10_FLOAT, {}};
         auto scene = texture(device.Get(), render_w, render_h, 1, DXGI_FORMAT_R11G11B10_FLOAT,
@@ -941,6 +1037,17 @@ int main(int argc, char** argv) {
                 // it stands still and the upscaler's picture is the ideal one.
                 frames.push_back({sun_names[k], 0, true, true, sun_jitters[k % 8][0], sun_jitters[k % 8][1], mild_sun ? 40u : UINT(48 + 8 * k), 0.06f, 0.6f, true,
                     mild_sun ? Frame::perfect : Frame::previous, k < 4 ? Frame::info : Frame::quality, sun_level * (1 + 0.1f * std::sin(k * 2.9f))});
+        // --zoom-out: the screen large for a while, then small: light on its glass far stronger than its thin text (the share of
+        // the picture the text explains falls from about a quarter to a few percent), which must not lose it. The upscaler's
+        // picture is magenta, so every pixel drawn counts.
+        static std::vector<std::string> zoom_names;
+        if (zoom_out) {
+            frames.clear();
+            for (int k = 1; k <= 96; ++k) zoom_names.push_back((k <= 32 ? "large_" : k <= 64 ? "small_" : "again_") + std::to_string((k - 1) % 32 + 1));
+            for (int k = 1; k <= 96; ++k)
+                frames.push_back({zoom_names[k - 1].c_str(), k > 32 && k <= 64 ? 1 : 0, true, true, sun_jitters[k % 8][0], sun_jitters[k % 8][1], 0, 0, 0, true,
+                    Frame::magenta, (k - 1) % 32 < 24 ? Frame::info : Frame::quality});
+        }
         auto set_material = [&](const Frame& f) {
             material[4] = f.glare ? std::array<float, 4>{0.25f, 0.3f, 0.15f, 0.8f} : std::array<float, 4>{};
             material[5] = {0, 0, f.dirt, f.shadow_u};
@@ -948,6 +1055,11 @@ int main(int argc, char** argv) {
             // the glint: brighter and on the sunlit side.
             material[6] = f.sun > 0 ? std::array<float, 4>{0.9f * f.sun, 0.85f * f.sun, 0.8f * f.sun, f.sun} : std::array<float, 4>{};
             if (f.sun > 0) material[4] = {0.45f, 0.25f, 0.1f, 2.0f * f.sun};
+            // As the Fenix's: light on the whole glass and a broad brighter part, wobbling a little from frame to frame.
+            static char glare_text[32] = "";
+            static const float glare_level = GetEnvironmentVariableA("GLASS_FIXTURE_GLARE", glare_text, sizeof(glare_text)) ? float(std::atof(glare_text)) : 1.0f; // 1.5 and up: never matched
+            static int wobble = 0;
+            if (zoom_out) material[4] = {0.35f, 0.4f, 0.4f, glare_level * (1 + 0.03f * std::sin(wobble++ * 2.9f))};
             upload(materials[0].Get(), material.data(), sizeof(material));
         };
         auto render_reference = [&](int camera, UINT eye) {
@@ -1688,8 +1800,11 @@ int main(int argc, char** argv) {
             if (vr) transition(list.Get(), eye_colour.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
             if (call + 1 == views) transition(list.Get(), scene.Get(), vr ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             if (warp && &f != &frames[0]) { // the software GPU takes very long over the composite pass: whether the screens are found and drawn is enough, before it runs
-                std::ifstream log_file(here / "glass-cockpit-dlss-fix.log", std::ios::binary);
-                const std::string text((std::istreambuf_iterator<char>(log_file)), {});
+                std::string text; // with the add-on and the standalone both there, the second one's log has the process ID in its name
+                for (const auto& name : {std::string("glass-cockpit-dlss-fix.log"), "glass-cockpit-dlss-fix-" + std::to_string(GetCurrentProcessId()) + ".log"}) {
+                    std::ifstream log_file(here / name, std::ios::binary);
+                    text.append(std::istreambuf_iterator<char>(log_file), {});
+                }
                 const bool tracked = text.find("milestone screen texture found through descriptor tracking") != std::string::npos;
                 const bool found = text.find("descriptor_size=64") != std::string::npos && text.find("milestone first cockpit screen recorded") != std::string::npos &&
                     text.find("milestone first overlay frame drawn") != std::string::npos && (!track || tracked);
@@ -1765,6 +1880,7 @@ int main(int argc, char** argv) {
             const double mean = interior ? error / interior : 0, ghost_mean = interior ? ghost / interior : 0;
             bool pass = true;
             if (f.check == Frame::quality) pass = interior > 10000 && mean < 0.02 && stray < covered / 50;
+            if (zoom_out && f.check == Frame::quality) pass = interior > 5000 && inner_replaced * 50 > interior * 49 && mean < 0.05 && stray < covered / 20;
             // --occluder: the fix must have left it alone (all but a few pixels at most).
             if (f.check == Frame::quality && occluder_test) pass = pass && occluder_n > 1000 && occluder_changed * 50 <= occluder_n;
             char occluder_text[48] = "";
