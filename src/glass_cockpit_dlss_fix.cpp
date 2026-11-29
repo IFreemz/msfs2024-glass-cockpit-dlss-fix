@@ -1482,7 +1482,9 @@ std::atomic<uint64_t> list_recordings{0};
 // a DLSS mode, render scale or window size changed in the sim, or switching between the monitor and VR. Without a
 // limit on their lifetime, six such changes in one session used them all up, and from then on no screen at a new
 // render size was fixed (logged as "map_allocation"). A map not looked up for map_idle_presents is retired to make
-// room, and freed map_idle_presents later, when nothing can still be using it.
+// room, and freed map_idle_presents later, when nothing can still be using it. Views still counted as waiting for their
+// upscaler call don't keep it: that call never came (the size changed in between, or no upscaler ran at that size), and
+// such maps would fill the limit again.
 constexpr size_t max_maps = 6;
 constexpr uint64_t map_idle_presents = 600;
 
@@ -1496,15 +1498,15 @@ Map* map_for(DeviceState& device, UINT width, UINT height, UINT layers) {
     if (!width || !height || width > 8192 || height > 8192 || !layers || layers > 8) return nullptr;
     std::erase_if(device.retired_maps, [&](const auto& retired) { return now - retired.second > map_idle_presents; });
     if (device.maps.size() >= max_maps) {
-        // The map unused the longest, if it has been idle long enough and has no views waiting for their upscaler call.
+        // The map unused the longest, if it has been idle long enough.
         auto oldest = device.maps.end();
         for (auto it = device.maps.begin(); it != device.maps.end(); ++it)
-            if (now - (*it)->used_present.load(std::memory_order_relaxed) > map_idle_presents && !(*it)->views.load() &&
+            if (now - (*it)->used_present.load(std::memory_order_relaxed) > map_idle_presents &&
                 (oldest == device.maps.end() || (*it)->used_present.load(std::memory_order_relaxed) < (*oldest)->used_present.load(std::memory_order_relaxed)))
                 oldest = it;
         if (oldest == device.maps.end()) return nullptr;
-        log("map_retired w=%u h=%u layers=%u (unused for %llu presents, making room for %ux%u layers=%u)", (*oldest)->width, (*oldest)->height,
-            (*oldest)->layers, now - (*oldest)->used_present.load(std::memory_order_relaxed), width, height, layers);
+        log("map_retired w=%u h=%u layers=%u (unused for %llu presents, %u views still waiting, making room for %ux%u layers=%u)", (*oldest)->width,
+            (*oldest)->height, (*oldest)->layers, now - (*oldest)->used_present.load(std::memory_order_relaxed), (*oldest)->views.load(), width, height, layers);
         device.retired_maps.emplace_back(std::move(*oldest), now);
         device.maps.erase(oldest);
     }
@@ -5910,6 +5912,8 @@ extern "C" __declspec(dllexport) int GlassFixPixelProbe(int request) {
     return hits < 0 ? -1 : (hits & 0xffff) | (pixel_probe_display_hits.load() << 16);
 }
 extern "C" __declspec(dllexport) void GlassFixHoldPasses(int hold) { hold_passes = hold != 0; }
+// Offline test host: it has no swapchain, so this many presents go by at once (what only counts them).
+extern "C" __declspec(dllexport) void GlassFixPresents(unsigned count) { present_count += count; }
 // Offline test host: the performance test with short phases (ms), and its text.
 extern "C" __declspec(dllexport) const char* GlassFixPerformanceTest(int settle_ms, int measure_ms) {
     static std::string text;

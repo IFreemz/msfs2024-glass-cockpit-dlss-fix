@@ -194,12 +194,12 @@ try {
             Copy-Item -LiteralPath 'glass-cockpit-dlss-fix.addon64' -Destination $addonHost
             Copy-Item -LiteralPath $ReShadeDll -Destination (Join-Path $addonHost 'ReShade64.asi')
             # ReShade as dxgi.dll (for its effects) and the standalone as winmm.dll, loaded after it: the device the fix's hook
-            # sees is ReShade's wrapper (build	est-winmm-reshade).
+            # sees is ReShade's wrapper (build\test-winmm-reshade).
             $wrappedHost = Join-Path $build 'test-winmm-reshade'
             if (Test-Path -LiteralPath $wrappedHost) { Remove-Item -LiteralPath $wrappedHost -Recurse -Force }
             Copy-Item -LiteralPath $winmmHost -Destination $wrappedHost -Recurse
             Copy-Item -LiteralPath $ReShadeDll -Destination (Join-Path $wrappedHost 'dxgi.dll')
-            # Both installed at once, the standalone loaded first (build	est-both): the add-on must fix the screens, the
+            # Both installed at once, the standalone loaded first (build\test-both): the add-on must fix the screens, the
             # standalone stay off.
             $bothHost = Join-Path $build 'test-both'
             if (Test-Path -LiteralPath $bothHost) { Remove-Item -LiteralPath $bothHost -Recurse -Force }

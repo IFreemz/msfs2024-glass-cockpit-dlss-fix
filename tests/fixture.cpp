@@ -84,6 +84,7 @@ const std::array<float, 3> gain{1.6f, 1.2f, 0.9f}, offset{0.02f, 0.01f, 0.03f};
 struct Params final : NVSDK_NGX_Parameter {
     ID3D12Resource *colour = nullptr, *output = nullptr, *depth = nullptr;
     float jitter_x = 0, jitter_y = 0;
+    UINT w = render_w, h = render_h;
     void Set(const char*, unsigned long long) override {}
     void Set(const char*, float) override {}
     void Set(const char*, double) override {}
@@ -103,8 +104,8 @@ struct Params final : NVSDK_NGX_Parameter {
     NVSDK_NGX_Result Get(const char*, int*) const override { return NVSDK_NGX_Result_FAIL_InvalidParameter; }
     NVSDK_NGX_Result Get(const char*, ID3D11Resource**) const override { return NVSDK_NGX_Result_FAIL_InvalidParameter; }
     NVSDK_NGX_Result Get(const char* key, unsigned int* value) const override {
-        if (!std::strcmp(key, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width)) *value = render_w;
-        else if (!std::strcmp(key, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height)) *value = render_h;
+        if (!std::strcmp(key, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width)) *value = w;
+        else if (!std::strcmp(key, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height)) *value = h;
         else *value = 0;
         return NVSDK_NGX_Result_Success;
     }
@@ -256,12 +257,12 @@ int main(int argc, char** argv) {
     try {
         const auto here = std::filesystem::path(argv[0]).parent_path();
         require(LoadLibraryW((here / L"_nvngx.dll").c_str()) != nullptr, "fake _nvngx.dll missing");
-        bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, churn = false, zoom_out = false, performance = false, late = false, optiscaler_fsr = false,
+        bool fsr = false, vr = false, screen_t0 = false, warp = false, track = false, reload = false, hotpatch = false, bench = false, nested = false, churn = false, zoom_out = false, sizes = false, performance = false, late = false, optiscaler_fsr = false,
             ngx_proxy = false, extra_pass = false, motion = false, fg_repeat = false, painted = false, depthless = false, rov = false, gauge_source = false, alpha_only = false, recreate = false, strong_sun = false, mild_sun = false, amber = false, gated = false, occluder_test = false;
         for (int i = 1; i < argc; ++i) {
             fsr |= !std::strcmp(argv[i], "--fsr"); vr |= !std::strcmp(argv[i], "--vr"); screen_t0 |= !std::strcmp(argv[i], "--screen-t0");
             reload |= !std::strcmp(argv[i], "--reload"); warp |= !std::strcmp(argv[i], "--warp"); track |= !std::strcmp(argv[i], "--track"); hotpatch |= !std::strcmp(argv[i], "--hotpatch"); bench |= !std::strcmp(argv[i], "--bench");
-            nested |= !std::strcmp(argv[i], "--nested"); churn |= !std::strcmp(argv[i], "--churn"); zoom_out |= !std::strcmp(argv[i], "--zoom-out"); performance |= !std::strcmp(argv[i], "--performance"); late |= !std::strcmp(argv[i], "--late");
+            nested |= !std::strcmp(argv[i], "--nested"); churn |= !std::strcmp(argv[i], "--churn"); zoom_out |= !std::strcmp(argv[i], "--zoom-out"); sizes |= !std::strcmp(argv[i], "--sizes"); performance |= !std::strcmp(argv[i], "--performance"); late |= !std::strcmp(argv[i], "--late");
             extra_pass |= !std::strcmp(argv[i], "--extra-pass");
             fg_repeat |= !std::strcmp(argv[i], "--fg-repeat");
             optiscaler_fsr |= !std::strcmp(argv[i], "--optiscaler-fsr");
@@ -1677,7 +1678,46 @@ int main(int argc, char** argv) {
         }
         const auto hold_passes = reinterpret_cast<void (*)(int)>(GetProcAddress(addon, "GlassFixHoldPasses"));
         require(hold_passes != nullptr, "exports missing");
+        // --sizes: the render size changes 16 times, 700 presents apart (DLSS modes tried one after another): first eight sizes
+        // whose screens get their upscaler call, then eight whose call never comes (the size changed in between, or no
+        // upscaler ran). The fix must have room for each, and for the first size again in the frames after.
+        const auto change_sizes = [&] {
+            const auto presents = reinterpret_cast<void (*)(unsigned)>(GetProcAddress(addon, "GlassFixPresents"));
+            require(presents != nullptr, "exports missing");
+            require(!vr && !fsr && !painted, "--sizes is flat DLSS on the display shader");
+            presents(700); // the first size unused meanwhile
+            ComPtr<ID3D12DescriptorHeap> size_rtvs, size_dsvs;
+            D3D12_DESCRIPTOR_HEAP_DESC srh{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0}, sdh{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+            check(device->CreateDescriptorHeap(&srh, IID_PPV_ARGS(&size_rtvs))); check(device->CreateDescriptorHeap(&sdh, IID_PPV_ARGS(&size_dsvs)));
+            for (UINT k = 0; k < 16; ++k) {
+                const UINT w = 656 + 64 * k, h = 368 + 36 * k;
+                auto target = texture(device.Get(), w, h, 1, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &black);
+                auto target_depth = texture(device.Get(), w, h, 1, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear);
+                auto r = size_rtvs->GetCPUDescriptorHandleForHeapStart(); r.ptr += k * rinc;
+                auto d = size_dsvs->GetCPUDescriptorHandleForHeapStart(); d.ptr += k * dinc;
+                device->CreateRenderTargetView(target.Get(), nullptr, r);
+                const D3D12_DEPTH_STENCIL_VIEW_DESC depth_view{DXGI_FORMAT_D32_FLOAT, D3D12_DSV_DIMENSION_TEXTURE2D};
+                device->CreateDepthStencilView(target_depth.Get(), &depth_view, d);
+                list->ClearRenderTargetView(r, black.Color, 0, nullptr);
+                list->ClearDepthStencilView(d, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+                bind(game_pso.Get(), 0);
+                const D3D12_VIEWPORT vp{0, 0, float(w), float(h), 0, 1}; const D3D12_RECT sc{0, 0, LONG(w), LONG(h)};
+                list->RSSetViewports(1, &vp); list->RSSetScissorRects(1, &sc);
+                list->OMSetRenderTargets(1, &r, FALSE, &d);
+                list->DrawIndexedInstanced(6, 1, 0, 1, 0);
+                if (k < 8) {
+                    transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    Params at = ngx; at.w = w; at.h = h; at.colour = target.Get(); at.depth = nullptr; at.jitter_x = at.jitter_y = 0;
+                    require(evaluate(list.Get(), nullptr, &at, nullptr) == NVSDK_NGX_Result_Success, "evaluate failed");
+                    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
+                submit();
+                presents(700);
+            }
+        };
         for (const auto& f : frames) {
+            if (sizes && !std::strcmp(f.name, "static_b")) change_sizes();
             if (late) hold_passes(&f < &frames[2]);
             set_jitter(f.jitter_positive);
             if (!std::strcmp(f.name, "warmup2")) Sleep(1500); // let the background PSO compile finish
@@ -1938,6 +1978,22 @@ int main(int argc, char** argv) {
         if (hotpatch) {
             std::printf("redirected DLSS: the other mod's handler ran %u times\n", mfg_handler_calls);
             all_passed = all_passed && mfg_handler_calls > 0;
+        }
+        if (sizes) { // the log's lines: every size got its map (the first one twice, before and after), none was refused
+            int created = 0, retired = 0, waiting = 0, refused = 0;
+            for (const auto& name : {std::string("glass-cockpit-dlss-fix.log"), "glass-cockpit-dlss-fix-" + std::to_string(GetCurrentProcessId()) + ".log"}) {
+                std::ifstream log(here / name);
+                for (std::string l; std::getline(log, l);) {
+                    created += l.find("map_created ") != std::string::npos;
+                    const bool is_retired = l.find("map_retired ") != std::string::npos;
+                    retired += is_retired;
+                    waiting += is_retired && l.find(", 1 views still waiting") != std::string::npos;
+                    refused += l.find("map_allocation") != std::string::npos;
+                }
+            }
+            std::printf("render size changes: %d maps made (18 expected), %d retired (12 expected), %d of them with views still waiting, %s\n",
+                created, retired, waiting, refused ? "sizes REFUSED" : "none refused");
+            all_passed = all_passed && created == 18 && retired == 12 && waiting >= 3 && !refused;
         }
         // --performance: the performance test with short phases, over upscaler calls with a new jitter each (real frames),
         // every third one repeated (frame generation).

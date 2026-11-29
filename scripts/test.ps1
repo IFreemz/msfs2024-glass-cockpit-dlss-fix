@@ -32,6 +32,7 @@ $cases = @(
     # The performance test (its thread, its numbers, the fix as it was afterwards).
     @{ Args = @('--performance'); Name = 'Offline performance test' }
     # A long session: heaps and screen textures made and destroyed by the thousand while other threads copy descriptors.
+    @{ Args = @('--sizes'); Name = 'Offline render size changes test' }
     @{ Args = @('--churn'); Name = 'Offline long session test' }
     @{ Args = @('--churn', '--track'); Name = 'Offline long session descriptor tracking test' }
     # 64-byte descriptors (Intel's newer GPUs; here Windows' software GPU), found by their bytes and by tracking.
