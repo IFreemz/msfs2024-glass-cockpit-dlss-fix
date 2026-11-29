@@ -48,6 +48,9 @@ try {
     # The performance test (its thread, its numbers, the fix as it was afterwards).
     & .\FlightSimulator2024.exe --performance
     if ($LASTEXITCODE) { throw "Offline performance test failed ($LASTEXITCODE)" }
+    # The render size changed many times in one session (DLSS modes, window sizes), also with screens whose upscaler call never came.
+    & .\FlightSimulator2024.exe --sizes
+    if ($LASTEXITCODE) { throw "Offline render size changes test failed ($LASTEXITCODE)" }
     # A long session: heaps and screen textures made and destroyed by the thousand while other threads copy descriptors.
     & .\FlightSimulator2024.exe --churn
     if ($LASTEXITCODE) { throw "Offline long session test failed ($LASTEXITCODE)" }
