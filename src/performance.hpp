@@ -18,8 +18,8 @@ struct Host {
 };
 // Starts the thread that writes the perf and health lines and runs the performance test (the first call only).
 void start(const Host& host);
-// Every call of the sim's upscaler (also while the fix is off): the real frames are told from frame generation's repeated
-// calls by the camera jitter.
+// Every call of the sim's upscaler (also while the fix is off): the real frames are told from repeated calls by the camera
+// jitter.
 void upscaler_call(float jitter_x, float jitter_y, unsigned output_w, unsigned output_h) noexcept;
 // Every call of DLSS Frame Generation (one per generated frame).
 void frame_generation_call() noexcept;

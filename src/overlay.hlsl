@@ -22,7 +22,9 @@ cbuffer Constants : register(b0)
                              // bit 3: smooth lines, bit 4: dark screen fix, bit 5: UV seam fix, bit 6: temporal anti-aliasing,
                              // bit 7: soft-edged line smoothing, bit 8: stable screen edges, bit 9: full-size sampling,
                              // bit 14: occlusion check (depth input bound), bit 15: reversed depth (closer = larger),
-                             // bit 16: screen capture (fit_input written), bit 23: painted_history is there
+                             // bit 16: screen capture (fit_input written), bit 23: painted_history is there,
+                             // bit 24: the fit, glass filter and clear passes run on the tiles listed by `find`, bit 25: the
+                             // composite pass on the output blocks listed by `find_output`
     float line_width;        // smooth lines: footprint scale, percent / 50 (1 = DLSS-like, the 50 % maximum)
     uint layer;              // map layer of this upscaler call (VR: one layer per view, in call order)
     float glass_strength;    // share of the glass layer (dirt, glare, reflections, shadows) kept, 0..1 (Advanced setting)
@@ -47,7 +49,7 @@ Texture2D<float4> displays[32] : register(t2);
 // reads: in VR one of the sim's two calls per frame gets both eyes' depth in one texture.
 Texture2DArray<float> scene_depth : register(t34);
 RWTexture2D<float4> output : register(u0);  // DLSS output, R11G11B10_FLOAT
-RWTexture2D<uint> tiles : register(u1);     // per 8x8 map tile: display slot + 1 this frame (0 = none)
+RWTexture2D<uint> tiles : register(u1);     // per 8x8 map tile: display slot + 1 this call (0 = none), see tile_bits
 RWStructuredBuffer<float4> params : register(u2); // per slot: [5s] = a.rgb, valid; [5s+1] = b.rgb, samples; [5s+2] = mean screen.rgb, fit quality; [5s+3] = detail quality, last good gain.rgb (negative: known from fine detail only); [5s+4] = brightness reference, brightest, dimmest mesh, frames their brightness didn't explain the picture
 RWTexture2DArray<float4> map_rw : register(u3);
 RWByteAddressBuffer sums : register(u4);    // per slot 20 x uint64 fixed point
@@ -71,6 +73,11 @@ RWTexture2D<float4> fit_input : register(u11);
 RWTexture2DArray<float4> painted_history : register(u12);
 // How far the glass layer varies around each render pixel this frame (see glass_filter and pack_spread; 0 = not known).
 RWTexture2D<uint> glass_spread : register(u13);
+// What there is to do this call: the tiles (8x8 render pixels) that hold screens from work_list on, and after room for all of
+// them the 8x8 output blocks over them (x + y * 65536). Counted in [0] and [4] while they are listed, and how many there are in
+// all in [8] and [12]. work_arguments: the indirect dispatches' arguments, [0] for the tiles, [16] for the blocks.
+RWByteAddressBuffer work : register(u14);
+RWByteAddressBuffer work_arguments : register(u15);
 SamplerState display_sampler : register(s0);
 
 static const uint slot_count = 32;
@@ -188,7 +195,7 @@ float brightness_ratio(float4 m, uint slot)
 {
     if (slot >= slot_count) return 1;
     // A slot that just took another texture: the reference is still the old texture's mesh, so against this frame's meshes
-    // (they come in during the fit pass; until then 1, the same for a texture on one mesh).
+    // (they come from `find`, before the fit pass).
     float reference = asfloat(edge_bounds.Load(((bounds_reset & (1u << slot)) ? brightness_next : brightness_base) + slot * 4));
     return reference > 0 ? clamp(map_level(m) / reference, 0, 16) : 1;
 }
@@ -299,6 +306,26 @@ void zero(uint3 id : SV_DispatchThreadID)
     for (uint c = id.x; c < 2 * slot_count * bounds_cells * bounds_cells; c += 64) edge_bounds.Store4(c * 16, uint4(0xffffffff, 0xffffffff, 0, 0));
 }
 
+// A group of an indirect dispatch, work_row to a row: the listed tile (or output block) instead. Past the end of the list:
+// outside of everything.
+static const uint work_list = 16, work_row = 64;
+uint2 tile_count() { return (map_size + 7) / 8; }
+void listed(uint bit, uint counter, uint list, inout uint3 id, inout uint3 group)
+{
+    if (!(flags & bit)) return;
+    const uint2 within = id.xy - group.xy * 8;
+    const uint i = group.y * work_row + group.x;
+    const uint at = i < work.Load(counter) ? work.Load(list + i * 4) : 0xffffffff;
+    group.xy = uint2(at & 0xffff, at >> 16);
+    id.xy = group.xy * 8 + within;
+}
+void listed_tile(inout uint3 id, inout uint3 group) { listed(1u << 24, 8, work_list, id, group); }
+void listed_block(inout uint3 id, inout uint3 group) { const uint2 t = tile_count(); listed(1u << 25, 12, work_list + t.x * t.y * 4, id, group); }
+
+static const uint tile_bits = 511; // in `tiles`: what the last call found there (a slot + 1, and whole_tile)
+uint layer_bit() { return 1u << (16 + layer); } // and whether this view's last call found something there
+static const uint whole_tile = 256; // in `tiles`: every render pixel of the tile is on a screen, with nothing in front of it
+
 uint bounds_address(uint slot, int2 cell) { return (slot * bounds_cells * bounds_cells + cell.y * bounds_cells + cell.x) * 16; }
 
 // Learnt extent (umin, vmin, umax, vmax) of the screen in one texture cell; false if nothing was seen there.
@@ -313,6 +340,7 @@ bool cell_bounds(uint slot, int2 cell, out float4 b)
 }
 
 groupshared uint tile_slot;
+groupshared uint tile_open; // the tile has a render pixel that shows no screen (or one with something in front of it)
 
 // detail: pooled products of neighbour differences (screen x, scene y): xx, yy, xy (fine detail only, see solve).
 void accumulate(uint slot, uint2 group, float3 x, float3 y, float3 detail)
@@ -404,11 +432,89 @@ float edge_coverage(uint slot, float2 uv, float2 dx, float2 dy, float2 location,
 }
 
 
+// Finds the tiles of render pixels that hold screens: those are all that the passes after it look at. Tiles that held one in
+// the call before, or in this view's call before (VR), are listed too: what the passes keep per render pixel is emptied there.
+// And a slot that took another texture gets its meshes' brightness this frame, which the fit pass reads the texture against:
+// read while the fit pass itself was still filling it (until 1.1.0), what came out of a swap frame's fit was a matter of timing.
+groupshared uint tile_found;
+[numthreads(8, 8, 1)]
+void find(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex)
+{
+    if (index == 0) tile_found = 0;
+    GroupMemoryBarrierWithGroupSync();
+    const int2 p = int2(id.xy);
+    const bool held = all(id.xy < map_size) && map_slot(map.Load(int4(p, layer, 0))) < slot_count;
+    if (held) InterlockedOr(tile_found, 1);
+    if (bounds_reset)
+    {
+        // The pixels the fit pass takes.
+        const float4 m = held ? load_map(p) : 0;
+        const uint slot = map_slot(m);
+        const float level = map_level(m);
+        bool counted = slot < slot_count && ((bounds_reset >> slot) & 1) && level >= brightness_floor && isfinite(level) && all(isfinite(scene.Load(int3(p, 0)).rgb));
+        if (counted)
+        {
+            const float4 r = load_map(p + int2(1, 0)), l = load_map(p - int2(1, 0));
+            const float4 d = load_map(p + int2(0, 1)), u = load_map(p - int2(0, 1));
+            counted = !one_spot(slot, map_slot(r) == slot ? r.xy - m.xy : map_slot(l) == slot ? m.xy - l.xy : 0,
+                                      map_slot(d) == slot ? d.xy - m.xy : map_slot(u) == slot ? m.xy - u.xy : 0);
+        }
+        while (WaveActiveAnyTrue(counted))
+            if (counted && slot == WaveReadLaneFirst(slot))
+            {
+                const uint brightest = asuint(WaveActiveMax(level));
+                uint unused;
+                if (WaveIsFirstLane()) edge_bounds.InterlockedMax(brightness_next + slot * 4, brightest, unused);
+                counted = false;
+            }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (index != 0 || any(group.xy >= tile_count())) return;
+    const bool found = tile_found != 0;
+    const uint before = tiles[group.xy];
+    if (!found && !(before & (tile_bits | layer_bit()))) return;
+    tiles[group.xy] = found ? before | layer_bit() : before & ~(tile_bits | layer_bit()); // the fit pass writes the rest
+    uint at;
+    work.InterlockedAdd(0, 1, at);
+    work.Store(work_list + at * 4, group.x | group.y << 16);
+}
+
+// The 8x8 blocks of the output whose pixels can meet such a tile (see the composite's first lines), one thread each.
+[numthreads(8, 8, 1)]
+void find_output(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 first = id.xy * 8;
+    if (any(first >= output_size)) return;
+    const uint2 last = min(first + 7, output_size - 1);
+    const int2 low = max(int2(floor((float2(first) + 0.5) * map_per_output - 0.5 + jitter)), 0);
+    const int2 high = min(int2(floor((float2(last) + 0.5) * map_per_output - 0.5 + jitter)) + 1, int2(map_size) - 1);
+    if (any(high < low)) return;
+    bool any_screen = false;
+    for (int y = low.y / 8; y <= high.y / 8 && !any_screen; ++y)
+        for (int x = low.x / 8; x <= high.x / 8 && !any_screen; ++x)
+            any_screen = (tiles[uint2(x, y)] & layer_bit()) != 0;
+    if (!any_screen) return;
+    uint at;
+    work.InterlockedAdd(4, 1, at);
+    const uint2 t = tile_count();
+    work.Store(work_list + t.x * t.y * 4 + at * 4, id.x | id.y << 16);
+}
+
+[numthreads(1, 1, 1)]
+void arguments(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 n = work.Load2(0);
+    work.Store4(0, uint4(0, 0, n)); // the counters empty for the next call
+    work_arguments.Store3(0, uint3(min(n.x, work_row), (n.x + work_row - 1) / work_row, 1));
+    work_arguments.Store3(16, uint3(min(n.y, work_row), (n.y + work_row - 1) / work_row, 1));
+}
+
 [numthreads(8, 8, 1)]
 void fit(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
+    listed_tile(id, group);
     sim_sampling = true;
-    if (index == 0) tile_slot = 0xffffffff;
+    if (index == 0) { tile_slot = 0xffffffff; tile_open = 0; }
     GroupMemoryBarrierWithGroupSync();
     int2 p = int2(id.xy);
     float4 m = load_map(p);
@@ -419,6 +525,7 @@ void fit(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : 
     // brightness off for several frames.
     const uint held = m.z < 0 ? map_slot(map.Load(int4(p, layer, 0))) : slot;
     if (held < slot_count) InterlockedMin(tile_slot, held);
+    if (slot >= slot_count) InterlockedOr(tile_open, 1);
 
     bool active = slot < slot_count;
     bool outline = false;
@@ -477,7 +584,7 @@ void fit(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : 
     }
     if (all(p < int2(map_size))) residual[p] = swapped_slot ? float4(0, 0, 0, slot + 1 + 128) : active && gain.w > 0 ? float4(y - gain.rgb * x, slot + 1 + (outline ? 64 : 0)) : 0;
     if ((flags & 65536) && all(p < int2(map_size))) fit_input[p] = active ? float4(x, slot + 1) : 0;
-    if (index == 0 && all(group.xy < (map_size + 7) / 8)) tiles[group.xy] = tile_slot < slot_count ? tile_slot + 1 : 0;
+    if (index == 0 && all(group.xy < (map_size + 7) / 8)) tiles[group.xy] = (tiles[group.xy] & ~(tile_bits | layer_bit())) | (tile_slot < slot_count ? tile_slot + 1 + (tile_open ? 0 : whole_tile) + layer_bit() : 0);
     // Diagnostics: screen pixels in the map at this call (the GPU's view: were this frame's screens drawn before it?).
     uint screen_pixels = WaveActiveCountBits(slot < slot_count && all(p < int2(map_size)));
     if (WaveIsFirstLane() && screen_pixels) { uint unused; edge_bounds.InterlockedAdd(diag_base + (diag_index & 63) * 4, screen_pixels, unused); }
@@ -635,7 +742,7 @@ float painted_value(uint slot, float2 uv, float2 gx, float2 gy)
 // when the view moves). A spot seen for the first time counts as unchanged: the sim's own picture until it changes.
 void update_painted_history(uint2 p, uint3 h)
 {
-    if (flags & (1u << 22)) return; // a repeated upscaler call for the same frame (frame generation): aged already
+    if (flags & (1u << 22)) return; // a repeated upscaler call for the same frame: aged already
     if (!(flags & (1u << 23))) return; // no painted readout yet: the history isn't there
     const uint own = uint(residual[p].w + 0.5) & 63;
     if (own == 0 || !((painted_slots >> (own - 1)) & 1)) { painted_history[h] = 0; return; }
@@ -683,7 +790,8 @@ bool glass_summed(uint2 at, out float3 glass, out float3 spread)
 [numthreads(8, 8, 1)]
 void glass_filter(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
-    const bool screen = tiles[group.xy] != 0;
+    listed_tile(id, group);
+    const bool screen = all(group.xy < tile_count()) && (tiles[group.xy] & tile_bits);
     const int2 corner = int2(group.xy * 8) - 3;
     if (screen)
         for (uint n = index; n < 225; n += 64)
@@ -898,8 +1006,8 @@ void solve(uint3 id : SV_DispatchThreadID)
 #endif
     real detail_quality = pooled_variance > 3e-6 && detail_xx > 0 && detail_yy > 0 && detail_xy > 0
         ? detail_xy * detail_xy / (detail_xx * detail_yy) : 0.0;
-    // A swap frame's fit reads brightness_next while the fit pass is still filling it (see brightness_ratio): with meshes at
-    // several brightnesses that can put the fit off, so it is only used if it matches well. With one brightness (a screen on
+    // A swap frame's fit is one frame's, and the reference new: with meshes at several brightnesses it is only used if it
+    // matches well. With one brightness (a screen on
     // one mesh, like the Fenix A320's displays) every pixel reads the same ratio either way, so the fit is as sound as any, and
     // for a screen matched before the swap the usual threshold applies: the Fenix swaps its displays' textures several times
     // a minute, and in the sun they score 0.2 to 0.5, so each such swap was left to the upscaler for a frame. The composite
@@ -1205,17 +1313,33 @@ float3 temporal_content(uint2 p, uint slot, float2 uv, float2 dx, float2 dy)
 }
 
 [numthreads(8, 8, 1)]
-void composite(uint3 id : SV_DispatchThreadID)
+void composite(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID)
 {
+    listed_block(id, group);
     if (any(id.xy >= output_size)) return;
     if (flags & 64) history_uv[uint3(id.xy, history_slice(true))] = 0; // not a screen pixel unless written below
     float2 location = (float2(id.xy) + 0.5) * map_per_output - 0.5 + jitter;
     int2 cell = int2(floor(location));
     if (any(cell < 0) || any(cell + 1 >= int2(map_size))) return;
     uint2 tile_size = (map_size + 7) / 8;
-    if (!(tiles[uint2(cell) / 8] | tiles[min(uint2(cell + 1) / 8, tile_size - 1)])) return; // both read at once: most pixels of most views end here
+    if (!((tiles[uint2(cell) / 8] | tiles[min(uint2(cell + 1) / 8, tile_size - 1)]) & tile_bits)) return; // both read at once: most pixels of most views end here
+    // In the middle of a screen: all render pixels from 3 before to 4 after this one's are on a screen with nothing in front.
+    // Nothing needs to be looked up there about what is in front, nor about where the screen ends (an edge is looked for at
+    // most 2.5 render pixels away; see edge_coverage, which is 1 or unknown there).
+    bool deep = false;
+    if (all(map_per_output <= 1.0001) && all(cell >= 3) && all(cell + 4 < int2(map_size)))
+    {
+        const uint2 first = uint2(cell - 3) / 8, last = uint2(cell + 4) / 8;
+        deep = (tiles[first] & tiles[uint2(last.x, first.y)] & tiles[uint2(first.x, last.y)] & tiles[last] & whole_tile) != 0;
+    }
     float4 a, b, c, d;
-    bool covered = tap(cell, a) & tap(cell + int2(1, 0), b) & tap(cell + int2(0, 1), c) & tap(cell + int2(1, 1), d);
+    bool covered = true;
+    if (deep)
+    {
+        a = map.Load(int4(cell, layer, 0)); b = map.Load(int4(cell + int2(1, 0), layer, 0));
+        c = map.Load(int4(cell + int2(0, 1), layer, 0)); d = map.Load(int4(cell + int2(1, 1), layer, 0));
+    }
+    else covered = tap(cell, a) & tap(cell + int2(1, 0), b) & tap(cell + int2(0, 1), c) & tap(cell + int2(1, 1), d);
     // Next to something in front of the screen, the upscaler's picture: the learnt edges and the edge stretcher would
     // continue the screen over it.
     if (!covered && min(min(a.z, b.z), min(c.z, d.z)) < 0) return;
@@ -1355,7 +1479,7 @@ void composite(uint3 id : SV_DispatchThreadID)
                 }
             }
         }
-        if ((flags & 256) && seam_share == 0)
+        if ((flags & 256) && seam_share == 0 && !deep)
         {
             float share = edge_coverage(map_slot(a), uv, dx, dy, location, false);
             if (share >= 0) coverage = share;
@@ -1396,8 +1520,10 @@ void composite(uint3 id : SV_DispatchThreadID)
         filled = true;
     }
     uint slot = map_slot(a);
-    pixel_brightness = inside ? lerp(lerp(brightness_ratio(a, slot), brightness_ratio(b, slot), f.x), lerp(brightness_ratio(c, slot), brightness_ratio(d, slot), f.x), f.y)
-                              : brightness_ratio(a, slot);
+    // One mesh (the same brightness at all four): looked up once.
+    pixel_brightness = brightness_ratio(a, slot);
+    if (inside && (a.w != b.w || a.w != c.w || a.w != d.w))
+        pixel_brightness = lerp(lerp(pixel_brightness, brightness_ratio(b, slot), f.x), lerp(brightness_ratio(c, slot), brightness_ratio(d, slot), f.x), f.y);
 
     // Edge fade: the display's edge in the map moves with the camera jitter every frame, and a hard cut there crawls
     // (and shows thin lines some aircraft have at the edge of their screen picture sharper than the sim does). Fade
@@ -1559,6 +1685,7 @@ void composite(uint3 id : SV_DispatchThreadID)
         }
     // Known at all of them (not next to a readout, nor where a screen just took another texture): the 64 render pixels
     // around need not be read again. They were the larger part of this pass.
+    const float3 upscaled = (flags & 4) ? output[id.xy].rgb : 0; // read once
     const bool spread_known = !painted && !(flags & 4096) && spread_weight > 0.05 && spread_weight > 0.999 * steady_weight;
     if (spread_known) { smooth_weight = 1; count = 1; }
     else [loop] for (int j = 0; j < 64; ++j)
@@ -1614,7 +1741,7 @@ void composite(uint3 id : SV_DispatchThreadID)
             // hardly changes with the jitter): DLSS's lines sit slightly elsewhere than the redrawn ones, differently every
             // frame. Debug bit 11: the smooth part only, everywhere.
             float detail = (flags & 2048) ? 0 : (flags & 4096) ? saturate(1 - 3 * outline_weight / (outline_weight + smooth_weight)) : 1;
-            glass = lerp(glass, clamp(output[id.xy].rgb - content, glass - spread, glass + spread), detail);
+            glass = lerp(glass, clamp(upscaled - content, glass - spread, glass + spread), detail);
         }
     }
     else if (steady_weight > 0.05)
@@ -1623,7 +1750,7 @@ void composite(uint3 id : SV_DispatchThreadID)
         // glass allows a frame (there is no remainder this frame to tell the local spread).
         glass = steady / steady_weight;
         float3 spread = 0.25 * abs(glass) + 0.002;
-        if ((flags & 4) && !(flags & 2048)) glass = clamp(output[id.xy].rgb - content, glass - spread, glass + spread);
+        if ((flags & 4) && !(flags & 2048)) glass = clamp(upscaled - content, glass - spread, glass + spread);
     }
     // A swap frame matched below 0.5 (see solve) with no glass layer here to keep: drawn on that fit alone, a screen in the
     // sun would come back without its glare for a frame. The upscaler's, as before.
@@ -1643,7 +1770,7 @@ void composite(uint3 id : SV_DispatchThreadID)
     if (flags & 2) colour = colour * float3(0.4, 1.0, 0.4) + float3(0, 0.02, 0);
     float keep = (blend < 1 ? blend * blend * (3 - 2 * blend) : 1) * coverage * trim_keep * painted_keep;
     if (band_share > 0 && (flags & 4)) keep *= 1 - band_share;
-    float3 under = output[id.xy].rgb;
+    float3 under = (flags & 4) ? upscaled : output[id.xy].rgb;
     if (painted && (flags & 2)) under = under * float3(0.4, 1.0, 0.4) + float3(0, 0.02, 0); // fading: tinted throughout
     if (keep < 1) colour = lerp(under, colour, keep);
     if (all(isfinite(colour))) output[id.xy] = float4(max(colour, 0), 1);
@@ -1652,7 +1779,8 @@ void composite(uint3 id : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void clear(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID)
 {
-    if (all(id.xy < map_size) && all(group.xy < (map_size + 7) / 8) && tiles[group.xy]) map_rw[uint3(id.xy, layer)] = 0;
+    listed_tile(id, group);
+    if (all(id.xy < map_size) && all(group.xy < (map_size + 7) / 8) && (tiles[group.xy] & tile_bits)) map_rw[uint3(id.xy, layer)] = 0;
 }
 
 // After the last pass that reads them: the learnt edges' next turn, and the next call's brightness references and counters.
@@ -1678,7 +1806,7 @@ void bounds(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// Frame generation: a repeated upscaler call for the same frame gets the first call's fixed pixels back (that call's output
+// A repeated upscaler call for the same frame gets the first call's fixed pixels back (that call's output
 // after the fix, bound in place of the scene) wherever the composite pass could have acted: the same early-outs, with the
 // first call's constants and its tiles (the fit pass writes them, the clear pass leaves them). No screen is read again.
 [numthreads(8, 8, 1)]
@@ -1689,6 +1817,6 @@ void restore(uint3 id : SV_DispatchThreadID)
     int2 cell = int2(floor(location));
     if (any(cell < 0) || any(cell + 1 >= int2(map_size))) return;
     uint2 tile_size = (map_size + 7) / 8;
-    if (!(tiles[uint2(cell) / 8] | tiles[min(uint2(cell + 1) / 8, tile_size - 1)])) return; // both read at once: most pixels of most views end here
+    if (!((tiles[uint2(cell) / 8] | tiles[min(uint2(cell + 1) / 8, tile_size - 1)]) & tile_bits)) return; // both read at once: most pixels of most views end here
     output[id.xy] = scene.Load(int3(id.xy, 0));
 }

@@ -1242,7 +1242,7 @@ int main(int argc, char** argv) {
                 transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 ngx.jitter_x = jx; ngx.jitter_y = jy;
                 require(evaluate(list.Get(), nullptr, &ngx, nullptr) == NVSDK_NGX_Result_Success, "evaluate failed");
-                // --fg-repeat: the sim with frame generation, two more upscaler runs for the frame (see the main loop).
+                // --fg-repeat: two more upscaler runs for the frame (see the main loop).
                 for (int again = 0; fg_repeat && again < 2; ++again) {
                     transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
                     D3D12_TEXTURE_COPY_LOCATION again_to{output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, again_from{prefill_upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
@@ -1886,8 +1886,8 @@ int main(int argc, char** argv) {
                     require(evaluate(list.Get(), nullptr, &extra, nullptr) == NVSDK_NGX_Result_Success, "evaluate (extra pass) failed");
                 }
                 require(evaluate(list.Get(), upscaler_handle, &ngx, nullptr) == NVSDK_NGX_Result_Success, "evaluate failed");
-                // --fg-repeat: like the sim with DLSS Frame Generation, two more upscaler runs for the same frame into the
-                // same output, each replacing the picture (the fix must end up on the last one).
+                // --fg-repeat: two more upscaler runs for the same frame into the same output (not DLSS Frame Generation, whose
+                // calls look like that and aren't: see --fg-calls), each replacing the picture (the fix must end up on the last one).
                 for (int again = 0; fg_repeat && again < 2; ++again) {
                     transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
                     D3D12_TEXTURE_COPY_LOCATION to{output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, from{prefill_upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};

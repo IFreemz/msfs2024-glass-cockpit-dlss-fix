@@ -42,6 +42,11 @@ try {
     if ($LASTEXITCODE) { throw "Offline painted screen plain passes test failed ($LASTEXITCODE)" }
     & .\FlightSimulator2024.exe --painted --rov --source --alpha --amber --mild-sun --plain
     if ($LASTEXITCODE) { throw "Offline amber painted decal in mild sun plain passes test failed ($LASTEXITCODE)" }
+    # The passes over the whole picture, not only over the tiles that hold screens (no indirect dispatch; as for a capture).
+    & .\FlightSimulator2024.exe --whole-picture
+    if ($LASTEXITCODE) { throw "Offline whole picture test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --vr --whole-picture
+    if ($LASTEXITCODE) { throw "Offline VR whole picture test failed ($LASTEXITCODE)" }
     # The passes still compiling when the first screens are drawn (they compile in the background).
     & .\FlightSimulator2024.exe --late
     if ($LASTEXITCODE) { throw "Offline late passes test failed ($LASTEXITCODE)" }
@@ -120,7 +125,7 @@ try {
     # Another mod (RenoDX's DLSS add-on) runs an extra DLSS pass at the same render size first: the fix goes on the sim's own.
     & .\FlightSimulator2024.exe --extra-pass
     if ($LASTEXITCODE) { throw "Offline extra DLSS pass test failed ($LASTEXITCODE)" }
-    # DLSS Frame Generation: the sim runs the upscaler three times per frame into the same output; the fix must be on the last.
+    # The upscaler run three times per frame into the same output (another mod's doing): the fix must be on the last.
     & .\FlightSimulator2024.exe --fg-repeat
     if ($LASTEXITCODE) { throw "Offline frame generation repeat test failed ($LASTEXITCODE)" }
     # DLSS Frame Generation's own calls, as Streamline makes them: the upscaler's parameters, another handle and command list.
