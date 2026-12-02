@@ -79,6 +79,9 @@ $cases = @(
     @{ Args = @('--ngx-proxy', '--vr'); Name = 'Offline DLSS answered by OptiScaler VR test' }
     # Another mod (RenoDX's DLSS add-on) runs an extra DLSS pass at the same render size first: the fix goes on the sim's own.
     @{ Args = @('--extra-pass'); Name = 'Offline extra DLSS pass test' }
+    # A scene thousands of times brighter (FSR on AMD GPUs: the Fenix A320's tablet in daylight at 1500 to 3000).
+    @{ Args = @('--bright'); Name = 'Offline bright scene test' }
+    @{ Args = @('--fsr', '--vr', '--bright'); Name = 'Offline bright scene FSR VR test' }
     # The passes over the whole picture, not only over the tiles that hold screens (no indirect dispatch; as for a capture).
     @{ Args = @('--whole-picture'); Name = 'Offline whole picture test' }
     @{ Args = @('--vr', '--whole-picture'); Name = 'Offline VR whole picture test' }
