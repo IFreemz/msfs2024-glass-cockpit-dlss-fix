@@ -42,6 +42,11 @@ try {
     if ($LASTEXITCODE) { throw "Offline painted screen plain passes test failed ($LASTEXITCODE)" }
     & .\FlightSimulator2024.exe --painted --rov --source --alpha --amber --mild-sun --plain
     if ($LASTEXITCODE) { throw "Offline amber painted decal in mild sun plain passes test failed ($LASTEXITCODE)" }
+    # A scene thousands of times brighter (FSR on AMD GPUs: the Fenix A320's tablet in daylight at 1500 to 3000).
+    & .\FlightSimulator2024.exe --bright
+    if ($LASTEXITCODE) { throw "Offline bright scene test failed ($LASTEXITCODE)" }
+    & .\FlightSimulator2024.exe --fsr --vr --bright
+    if ($LASTEXITCODE) { throw "Offline bright scene FSR VR test failed ($LASTEXITCODE)" }
     # The passes over the whole picture, not only over the tiles that hold screens (no indirect dispatch; as for a capture).
     & .\FlightSimulator2024.exe --whole-picture
     if ($LASTEXITCODE) { throw "Offline whole picture test failed ($LASTEXITCODE)" }

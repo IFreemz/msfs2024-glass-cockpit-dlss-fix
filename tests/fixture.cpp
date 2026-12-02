@@ -197,6 +197,8 @@ static uint32_t encode_float(float v, int mantissa_bits) {
     return (uint32_t(e) << mantissa_bits) | mantissa;
 }
 static uint32_t encode_r11g11b10(std::array<float, 3> c) { return encode_float(c[0], 6) | (encode_float(c[1], 6) << 11) | (encode_float(c[2], 5) << 22); }
+// --bright: the scene this many times brighter (the sim's picture with FSR on AMD GPUs reaches thousands).
+float scene_scale = 1;
 static std::array<float, 3> r11g11b10(uint32_t v) { return {f11(v & 0x7ff, 6), f11((v >> 11) & 0x7ff, 6), f11(v >> 22, 5)}; }
 
 // PFD-like content: black background, thin white/green/magenta lines and blocky "glyphs".
@@ -265,6 +267,7 @@ int main(int argc, char** argv) {
             extra_pass |= !std::strcmp(argv[i], "--extra-pass");
             fg_repeat |= !std::strcmp(argv[i], "--fg-repeat");
             fg_calls |= !std::strcmp(argv[i], "--fg-calls"); fg_unknown |= !std::strcmp(argv[i], "--fg-unknown");
+            if (!std::strcmp(argv[i], "--bright")) scene_scale = 2000;
             optiscaler_fsr |= !std::strcmp(argv[i], "--optiscaler-fsr");
             ngx_proxy |= !std::strcmp(argv[i], "--ngx-proxy");
             motion |= !std::strcmp(argv[i], "--motion");
@@ -589,17 +592,18 @@ int main(int argc, char** argv) {
         const float threshold[4]{0, 0, 0, 0}; upload(render_cb.Get(), threshold, sizeof(threshold));
         std::array<std::array<float, 4>, 17> material{};
         material[1][3] = 1;
-        material[2] = {gain[0], gain[1], gain[2], 0}; material[3] = {offset[0], offset[1], offset[2], 0};
+        material[2] = {gain[0] * scene_scale, gain[1] * scene_scale, gain[2] * scene_scale, 0};
+        material[3] = {offset[0] * scene_scale, offset[1] * scene_scale, offset[2] * scene_scale, 0};
         std::array<ComPtr<ID3D12Resource>, 2> materials;
         for (int glare = 0; glare < 2; ++glare) {
             // Sun glare: a soft bright spot on one corner of the display (uv 0.25,0.3, radius 0.15).
-            material[4] = glare ? std::array<float, 4>{0.25f, 0.3f, 0.15f, 0.8f} : std::array<float, 4>{};
+            material[4] = glare ? std::array<float, 4>{0.25f, 0.3f, 0.15f, 0.8f * scene_scale} : std::array<float, 4>{};
             materials[glare] = buffer(device.Get(), 512, D3D12_HEAP_TYPE_UPLOAD); upload(materials[glare].Get(), material.data(), sizeof(material));
         }
         material[4] = {};
-        material[2] = {gain[0] * 50, gain[1] * 50, gain[2] * 50, 0};
+        material[2] = {gain[0] * 50 * scene_scale, gain[1] * 50 * scene_scale, gain[2] * 50 * scene_scale, 0};
         material_faint = buffer(device.Get(), 512, D3D12_HEAP_TYPE_UPLOAD); upload(material_faint.Get(), material.data(), sizeof(material));
-        material[2] = {gain[0], gain[1], gain[2], 0};
+        material[2] = {gain[0] * scene_scale, gain[1] * scene_scale, gain[2] * scene_scale, 0};
 
         // Textures: 2x1 alpha texture (t0) and a 768x768 5-mip render-target display texture (t1). A virtual painting
         // (--painted) has the full chain of 10 mip levels.
@@ -1674,6 +1678,7 @@ int main(int argc, char** argv) {
         const auto create_feature = reinterpret_cast<NgxCreate>(GetProcAddress(GetModuleHandleW(L"_nvngx.dll"), "NVSDK_NGX_D3D12_CreateFeature"));
         require(create_feature != nullptr, "fake _nvngx.dll has no CreateFeature");
         require(!fg_calls || (!vr && !fsr && !painted && !ngx_proxy && !fg_repeat), "--fg-calls is flat DLSS on the display shader");
+        require(scene_scale == 1 || (!motion && !painted && !occluder_test && !zoom_out), "--bright is the main test, flat or VR, DLSS or FSR");
         static char unknown_handle_memory[3];
         const auto unknown_handle = [](int i) { return reinterpret_cast<NVSDK_NGX_Handle*>(&unknown_handle_memory[i]); };
         NVSDK_NGX_Handle *upscaler_handle = nullptr, *generation_handle = nullptr;
@@ -1763,7 +1768,10 @@ int main(int argc, char** argv) {
             if (f.scroll != current_scroll) { upload_display(f.scroll); current_scroll = f.scroll; }
             const int variant = f.camera == 1 ? 1 : (f.glare ? 2 : 0);
             std::array<std::vector<std::array<float, 4>>, 2> refs;
-            for (UINT eye = 0; eye < views; ++eye) refs[eye] = render_reference(variant, eye);
+            for (UINT eye = 0; eye < views; ++eye) {
+                refs[eye] = render_reference(variant, eye);
+                if (scene_scale != 1) for (auto& v : refs[eye]) for (int c = 0; c < 3; ++c) v[c] /= scene_scale; // --bright: compared at the usual scale
+            }
             // --occluder: where it is in each eye (render pixels): 60 wide over the middle half of the screen's height, a
             // quarter of the way across the screen in one eye and half way in the other. The ideal picture shows it, not the
             // screen (and the fake DLSS output there is magenta, like everything that isn't screen).
@@ -1841,7 +1849,8 @@ int main(int argc, char** argv) {
             // Fake DLSS output: the current unjittered image (perfect), the previous frame's (ghost) or magenta.
             const auto& source = f.prefill == Frame::perfect ? ref : previous_ref.empty() ? ref : previous_ref;
             for (size_t i = 0; i < prefill.size(); ++i)
-                prefill[i] = f.prefill == Frame::magenta || source[i][3] <= 0 ? encode_r11g11b10({1, 0, 1}) : encode_r11g11b10({source[i][0], source[i][1], source[i][2]});
+                prefill[i] = f.prefill == Frame::magenta || source[i][3] <= 0 ? encode_r11g11b10({scene_scale, 0, scene_scale})
+                    : encode_r11g11b10({source[i][0] * scene_scale, source[i][1] * scene_scale, source[i][2] * scene_scale});
             {
                 void* data = nullptr; check(prefill_upload->Map(0, nullptr, &data));
                 for (UINT y = 0; y < output_h; ++y)
@@ -1938,7 +1947,8 @@ int main(int argc, char** argv) {
             for (UINT y = 0; y < output_h; ++y) for (UINT x = 0; x < output_w; ++x) {
                 const size_t i = size_t(y) * output_w + x;
                 const uint32_t bits = *reinterpret_cast<const uint32_t*>(static_cast<uint8_t*>(mapped) + out_rb.footprint.Offset + size_t(y) * out_rb.footprint.Footprint.RowPitch + x * 4);
-                const auto c = r11g11b10(bits), before = r11g11b10(prefill[i]);
+                auto c = r11g11b10(bits), before = r11g11b10(prefill[i]);
+                for (int k = 0; k < 3; ++k) { c[k] /= scene_scale; before[k] /= scene_scale; }
                 const bool changed = bits != prefill[i];
                 const bool in_ref = ref[i][3] > 0;
                 bool inner = in_ref;

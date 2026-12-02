@@ -87,6 +87,10 @@ static const uint terms = 20;
 static const uint sum_banks = 32;
 static const uint params_per_slot = 5; // float4s per slot in params
 static const float fixed_scale = 16777216.0;
+// The sim's picture is summed in 64ths: the sums have the same headroom as when it was clipped at 1024 (until 1.1.0), and it
+// goes up to half precision's largest value. Values far over 1024 come with FSR on AMD GPUs (the Fenix A320's tablet in
+// daylight at 1500 to 3000): clipped, its brightness match fell from 0.99 to 0.27 and the tablet was drawn washed out.
+static const float scene_unit = 64, scene_max = 65504;
 static const uint bounds_cells = 64;
 // Learnt edges in two halves that take turns (a new one every 128 upscaler calls, about a second): each call learns into
 // the current half, which was emptied when its turn began, and uses what both halves have seen. So an edge the camera no
@@ -543,7 +547,7 @@ void fit(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : 
         // Parts of the mesh that show one spot of the texture (see one_spot) carry no picture of it: the composite leaves
         // them to the upscaler, and what the sim shows there would only drag the brightness match down.
         active = all(isfinite(y)) && !one_spot(slot, dx, dy);
-        y = clamp(y, 0, 1024);
+        y = clamp(y, 0, scene_max);
         // Fine detail: differences to the right and lower neighbour on the same display. Sun glare and other smooth
         // light on the glass hardly changes these, so dark screens with thin symbols still score well in the sun.
         [unroll] for (uint k = 0; k < 2; ++k)
@@ -551,7 +555,7 @@ void fit(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : 
             float4 n = k ? d : r;
             int2 np = p + int2(1 - k, k);
             if (map_slot(n) != slot) continue;
-            float3 hy = clamp(scene.Load(int3(np, 0)).rgb, 0, 1024) - y;
+            float3 hy = clamp(scene.Load(int3(np, 0)).rgb, 0, scene_max) - y;
             float3 hx = sample_display(slot, n.xy, dx, dy) - x;
             if (all(isfinite(hy))) detail += float3(dot(hx, hx), dot(hy, hy), dot(hx, hy));
             outline = outline || abs(dot(hx, luma)) > 0.02;
@@ -629,7 +633,7 @@ void fit(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : 
             uint first = WaveReadLaneFirst(slot);
             if (slot == first)
             {
-                accumulate(slot, group.xy, x, y, detail);
+                accumulate(slot, group.xy, x, y / scene_unit, detail / float3(1, scene_unit * scene_unit, scene_unit));
                 // The slot's brightest mesh this frame: the next frame's brightness reference.
                 float level = map_level(m);
                 float brightest = WaveActiveMax(level >= brightness_floor && isfinite(level) ? level : 0);
@@ -886,6 +890,8 @@ void solve(uint3 id : SV_DispatchThreadID)
         sums.Store2(base + i * 8, 0);
     }
     v[0] = pair_scaled(v[0], fixed_scale); // a count
+    [unroll] for (uint k = 4; k < terms; ++k) // the sim's picture in its own units (see scene_unit)
+        if (k < 7 || (k >= 10 && k != 16)) v[k] = pair_scaled(v[k], (k >= 13 && k < 16) || k == 17 ? scene_unit * scene_unit : scene_unit);
 #else
     double v[terms];
     [unroll] for (uint i = 0; i < terms; ++i)
@@ -894,6 +900,8 @@ void solve(uint3 id : SV_DispatchThreadID)
         v[i] = i == 0 ? double(raw) : double(raw) / fixed_scale;
         sums.Store<uint64_t>(base + i * 8, 0);
     }
+    [unroll] for (uint k = 4; k < terms; ++k) // the sim's picture in its own units (see scene_unit)
+        if (k < 7 || (k >= 10 && k != 16)) v[k] *= (k >= 13 && k < 16) || k == 17 ? scene_unit * scene_unit : scene_unit;
 #endif
     float4 previous_a = params[slot * params_per_slot], previous_b = params[slot * params_per_slot + 1], previous_q = params[slot * params_per_slot + 2];
     // The screen texture is read times each mesh's brightness relative to the slot's reference: when the reference
