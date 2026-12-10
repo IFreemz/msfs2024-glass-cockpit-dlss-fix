@@ -14,6 +14,8 @@ Install
    If Windows asks whether to replace an existing dxgi.dll there, DON'T: another mod (usually ReShade or OptiScaler)
    already uses that name. Rename this dxgi.dll to version.dll or winmm.dll instead (whichever isn't taken there):
    it works the same under those names. Install it only once, under one name.
+   As version.dll it doesn't load if "Disable fullscreen optimizations" is ticked for FlightSimulator2024.exe
+   (Properties, Compatibility tab): untick it, or use winmm.dll.
 2. Select DLSS or FSR in the sim's graphics settings and load a flight.
 3. Press Ctrl+Shift+F6: the settings window opens and says "Working: fixing N screens".
 
