@@ -363,6 +363,8 @@ problems in plain words, e.g. no upscaler selected, or a sim update that changed
 | A short freeze the moment the first cockpit screen appears | Update to 1.1.1 or newer |
 | AMD and Intel GPUs: the frame rate falls slowly over a long flight, or is CPU-limited with the fix | Update to 1.1.1 or newer (following the screens took older versions more and more time and memory there) |
 | Intel Arc: nothing is fixed, the log says `device_ignored ... descriptor_size=64` | Update to 1.1.1 or newer, and please say if it works there |
+| A screen looks washed out or flickers in very bright light (seen on the Fenix A320's tablet with FSR) | Update to 1.1.1 or newer (older versions lost a screen's brightness match when the scene was very bright) |
+| Fenix A320: the upper ECAM stops being fixed once you zoom out far enough | Update to 1.1.1 or newer |
 | Sim freezes when a Fenix aircraft loads, with RenoDX's DLSS add-on installed | Remove `renodx-dlss.addon64`; see [Other mods](#other-mods) |
 | "Only DLSS Frame Generation is running" | Frame Generation is on but Anti-Aliasing isn't DLSS or FSR (e.g. TAA). Set Anti-Aliasing to DLSS (any mode, DLAA too) or FSR; Frame Generation can stay on |
 | Some screens of an aircraft stay normal | Look at those screens in the cockpit, press **Screen probe** under Bug reports (writes a short diagnostic to the log), then send both logs and the aircraft name |
