@@ -1,7 +1,8 @@
 // The standalone fix: dxgi.dll pass-through. The fix is installed as dxgi.dll next to FlightSimulator2024.exe, so
 // Windows loads it in place of the system's dxgi.dll when the sim starts (early enough to see the sim create its
 // graphics device). The sim, Windows' own D3D12 runtime and other mods then call these exports; each calls the same
-// export of the system's dxgi.dll. The exports are the ones ReShade provides when it is installed as dxgi.dll.
+// export of the system's dxgi.dll. The exports are the ones ReShade provides when it is installed as dxgi.dll; the
+// system dxgi.dll's other exports (undocumented, signatures unknown) pass through the stubs in proxy_exports.asm.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>

@@ -1,6 +1,7 @@
 ; Pass-through exports of version.dll and winmm.dll (src\proxy_exports.cpp), for the standalone installed under one
-; of those names. Each export jumps to the system DLL's function, which is looked up on its first call.
-; Generated from the exports of Windows 11 24H2's System32\version.dll and winmm.dll.
+; of those names, and the system dxgi.dll's undocumented exports that src\dxgi_proxy.cpp doesn't write out. Each
+; export jumps to the system DLL's function, which is looked up on its first call.
+; Generated from the exports of Windows 11 24H2's System32\version.dll and winmm.dll (and build 26300's dxgi.dll).
 
 EXTERN glass_proxy_resolve:PROC
 EXTERN glass_proxy_targets:QWORD
@@ -2011,5 +2012,75 @@ proxy_winmm_ordinal2_resolve:
     mov r11d, 197
     jmp proxy_resolve_common
 proxy_winmm_ordinal2 ENDP
+
+proxy_dxgi_ApplyCompatResolutionQuirking PROC
+    mov rax, qword ptr [glass_proxy_targets + 1584]
+    test rax, rax
+    jz proxy_dxgi_ApplyCompatResolutionQuirking_resolve
+    jmp rax
+proxy_dxgi_ApplyCompatResolutionQuirking_resolve:
+    mov r11d, 198
+    jmp proxy_resolve_common
+proxy_dxgi_ApplyCompatResolutionQuirking ENDP
+
+proxy_dxgi_DXGIDisableVBlankVirtualization PROC
+    mov rax, qword ptr [glass_proxy_targets + 1592]
+    test rax, rax
+    jz proxy_dxgi_DXGIDisableVBlankVirtualization_resolve
+    jmp rax
+proxy_dxgi_DXGIDisableVBlankVirtualization_resolve:
+    mov r11d, 199
+    jmp proxy_resolve_common
+proxy_dxgi_DXGIDisableVBlankVirtualization ENDP
+
+proxy_dxgi_PIXBeginCapture PROC
+    mov rax, qword ptr [glass_proxy_targets + 1600]
+    test rax, rax
+    jz proxy_dxgi_PIXBeginCapture_resolve
+    jmp rax
+proxy_dxgi_PIXBeginCapture_resolve:
+    mov r11d, 200
+    jmp proxy_resolve_common
+proxy_dxgi_PIXBeginCapture ENDP
+
+proxy_dxgi_PIXEndCapture PROC
+    mov rax, qword ptr [glass_proxy_targets + 1608]
+    test rax, rax
+    jz proxy_dxgi_PIXEndCapture_resolve
+    jmp rax
+proxy_dxgi_PIXEndCapture_resolve:
+    mov r11d, 201
+    jmp proxy_resolve_common
+proxy_dxgi_PIXEndCapture ENDP
+
+proxy_dxgi_PIXGetCaptureState PROC
+    mov rax, qword ptr [glass_proxy_targets + 1616]
+    test rax, rax
+    jz proxy_dxgi_PIXGetCaptureState_resolve
+    jmp rax
+proxy_dxgi_PIXGetCaptureState_resolve:
+    mov r11d, 202
+    jmp proxy_resolve_common
+proxy_dxgi_PIXGetCaptureState ENDP
+
+proxy_dxgi_SetAppCompatStringPointer PROC
+    mov rax, qword ptr [glass_proxy_targets + 1624]
+    test rax, rax
+    jz proxy_dxgi_SetAppCompatStringPointer_resolve
+    jmp rax
+proxy_dxgi_SetAppCompatStringPointer_resolve:
+    mov r11d, 203
+    jmp proxy_resolve_common
+proxy_dxgi_SetAppCompatStringPointer ENDP
+
+proxy_dxgi_UpdateHMDEmulationStatus PROC
+    mov rax, qword ptr [glass_proxy_targets + 1632]
+    test rax, rax
+    jz proxy_dxgi_UpdateHMDEmulationStatus_resolve
+    jmp rax
+proxy_dxgi_UpdateHMDEmulationStatus_resolve:
+    mov r11d, 204
+    jmp proxy_resolve_common
+proxy_dxgi_UpdateHMDEmulationStatus ENDP
 
 END

@@ -17,6 +17,14 @@ EXPORTS
     DXGIDeclareAdapterRemovalSupport PRIVATE
     DXGIGetDebugInterface1 PRIVATE
     DXGIReportAdapterConfiguration PRIVATE
+    ; Undocumented, signatures unknown: passed through by the stubs in src\proxy_exports.asm.
+    ApplyCompatResolutionQuirking=proxy_dxgi_ApplyCompatResolutionQuirking PRIVATE
+    DXGIDisableVBlankVirtualization=proxy_dxgi_DXGIDisableVBlankVirtualization PRIVATE
+    PIXBeginCapture=proxy_dxgi_PIXBeginCapture PRIVATE
+    PIXEndCapture=proxy_dxgi_PIXEndCapture PRIVATE
+    PIXGetCaptureState=proxy_dxgi_PIXGetCaptureState PRIVATE
+    SetAppCompatStringPointer=proxy_dxgi_SetAppCompatStringPointer PRIVATE
+    UpdateHMDEmulationStatus=proxy_dxgi_UpdateHMDEmulationStatus PRIVATE
 
     ; version.dll and winmm.dll, for installing the standalone under one of those names (src\proxy_exports.asm).
     GetFileVersionInfoA=proxy_version_GetFileVersionInfoA PRIVATE
